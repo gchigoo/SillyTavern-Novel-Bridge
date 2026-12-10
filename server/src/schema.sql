@@ -22,9 +22,12 @@ CREATE TABLE IF NOT EXISTS nb_jobs (
  operation_id uuid NOT NULL UNIQUE, status text NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','processing','retry','paused','synced','failed')),
  attempts integer NOT NULL DEFAULT 0, terminal boolean NOT NULL DEFAULT false, exported boolean NOT NULL DEFAULT false,
  error text, retry_at timestamptz NOT NULL DEFAULT now(), created_at timestamptz NOT NULL DEFAULT now(),
+ submitted_at timestamptz,
  UNIQUE(novel_id,chapter_no,revision), FOREIGN KEY(novel_id,chapter_no,revision) REFERENCES nb_revisions(novel_id,chapter_no,revision)
 );
+ALTER TABLE nb_jobs ADD COLUMN IF NOT EXISTS submitted_at timestamptz;
 CREATE INDEX IF NOT EXISTS nb_jobs_ready ON nb_jobs(status,retry_at);
+CREATE INDEX IF NOT EXISTS nb_jobs_active ON nb_jobs(retry_at,created_at,id) WHERE status IN ('queued','processing','retry');
 CREATE TABLE IF NOT EXISTS nb_requests (
  novel_id uuid NOT NULL REFERENCES nb_novels(id), request_id uuid NOT NULL, payload_hash text NOT NULL, receipt jsonb NOT NULL,
  PRIMARY KEY(novel_id,request_id)
@@ -54,11 +57,16 @@ CREATE TABLE IF NOT EXISTS nb_chat_entries (
  FOREIGN KEY(vault_id,message_id,revision) REFERENCES nb_chat_revisions(vault_id,message_id,revision),
  CHECK((position IS NULL)=(content_hash IS NULL))
 );
+CREATE INDEX IF NOT EXISTS nb_chat_entries_active ON nb_chat_entries(vault_id,position) WHERE position IS NOT NULL;
 CREATE TABLE IF NOT EXISTS nb_chat_jobs (
  id uuid PRIMARY KEY, vault_id uuid NOT NULL, message_id uuid NOT NULL, revision integer NOT NULL,
  operation_id uuid NOT NULL UNIQUE, status text NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','processing','retry','paused','synced','failed')),
  attempts integer NOT NULL DEFAULT 0, terminal boolean NOT NULL DEFAULT false, exported boolean NOT NULL DEFAULT false,
  error text, retry_at timestamptz NOT NULL DEFAULT now(), created_at timestamptz NOT NULL DEFAULT now(),
+ submitted_at timestamptz,
  UNIQUE(vault_id,message_id,revision), FOREIGN KEY(vault_id,message_id,revision) REFERENCES nb_chat_revisions(vault_id,message_id,revision)
 );
+ALTER TABLE nb_chat_jobs ADD COLUMN IF NOT EXISTS submitted_at timestamptz;
 CREATE INDEX IF NOT EXISTS nb_chat_jobs_ready ON nb_chat_jobs(status,retry_at);
+CREATE INDEX IF NOT EXISTS nb_chat_jobs_active ON nb_chat_jobs(retry_at,created_at,id) WHERE status IN ('queued','processing','retry');
+CREATE INDEX IF NOT EXISTS nb_chat_jobs_vault_status ON nb_chat_jobs(vault_id,status);

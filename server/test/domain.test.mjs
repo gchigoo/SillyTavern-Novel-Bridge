@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { filterFacts, replayState, buildContext, exportParts, hash, parse, schemas, visibleChapters } from '../src/domain.mjs';
+import { filterFacts, replayState, buildContext, exportParts, hash, parse, schemas, visibleChapters, markdown } from '../src/domain.mjs';
 import { exportRevision } from '../src/worker.mjs';
 
 const id = '20feb9bd-3c23-44b6-b9a6-0d9b04b732a8';
@@ -65,4 +65,15 @@ test('immutable export is reproducible and never overwrites mismatching content'
     await assert.rejects(exportRevision(root, job), { category: 'export_mismatch' });
     assert.equal(await readFile(filename, 'utf8'), 'different');
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+test('buildContext compacts verbose state evidence before failing budget and markdown sanitizes title newlines', () => {
+  const verbose = Array.from({ length: 10 }, (_, i) => ({ entity: `人物${i}`, field: '状态', value: '正常', evidence: '证'.repeat(500) }));
+  const input = { novel: { id, canon: '设定', epoch: 2 }, chapters: [chapter(1, 1, { stateDelta: verbose })], chapterNumber: 2, query: '提纲', facts: [] };
+  const result = buildContext(input, 1500);
+  assert.ok(result.contextText.length <= 1500);
+  assert.ok(result.contextText.includes('人物0'));
+  assert.ok(!result.contextText.includes('证'.repeat(100)));
+  assert.ok(result.warnings.some(w => w.includes('省略状态证据')));
+  const md = markdown({ number: 1, revision: 1, title: '第一行\n## 注入标题', content: '正文' });
+  assert.equal(md.split('\n')[0], '# 第一行 ## 注入标题');
 });

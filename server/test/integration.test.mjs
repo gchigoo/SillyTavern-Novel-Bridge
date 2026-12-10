@@ -176,6 +176,43 @@ test('HTTP, PostgreSQL transactions and durable worker against real local HTTP s
       await reset(); const novel = await create(); await finalize(novel.id, 1);
       await Promise.all([worker().tick(), worker().tick()]); assert.equal(services.state.retains.length, 1);
     });
+    await t.test('disappeared operations pause without infinite retain loops and stuck processing times out cleanly', async () => {
+      await reset(); const novel = await create(), receipt = (await finalize(novel.id, 1)).body;
+      await worker().tick();
+      assert.equal(services.state.retains.length, 1);
+      // Simulate upstream losing the operation after accepting 202.
+      services.state.operations.clear();
+      await worker().tick();
+      assert.equal((await job(receipt.jobId)).status, 'retry');
+      assert.equal((await job(receipt.jobId)).error, 'operation_missing');
+      assert.equal(services.state.retains.length, 1);
+      await worker().tick();
+      assert.equal((await job(receipt.jobId)).status, 'paused');
+      assert.equal(services.state.retains.length, 1);
+      // Manual retry clears submitted_at so resubmission can proceed.
+      await request(`/novels/${novel.id}/jobs/${receipt.jobId}/retry`, {});
+      await worker().tick();
+      assert.equal(services.state.retains.length, 2);
+      // Processing timeout pauses stuck operations.
+      await new Worker(store, hindsight, { exportRoot, pollMs: 0, retryBaseMs: 0, processingTimeoutMs: 0 }).tick();
+      assert.equal((await job(receipt.jobId)).status, 'paused');
+      assert.equal((await job(receipt.jobId)).error, 'operation_timeout');
+    });
+    await t.test('terminal failure can be superseded by a newer revision and refuses late retry afterwards', async () => {
+      await reset(); const novel = await create(), first = (await finalize(novel.id, 1)).body, second = (await finalize(novel.id, 1, input(1))).body;
+      await worker().tick();
+      const firstJob = await job(first.jobId);
+      services.state.operations.get(firstJob.operation_id).status = 'failed';
+      await worker().tick();
+      assert.equal((await job(first.jobId)).status, 'failed');
+      // Next tick allows r2 to proceed without retrying obsolete r1.
+      await worker().tick();
+      assert.equal((await job(second.jobId)).status, 'processing');
+      assert.equal((await request(`/novels/${novel.id}/jobs/${first.jobId}/retry`, {})).status, 409);
+      const detail = await store.detail('alice', novel.id);
+      assert.equal(detail.jobs.find(j => j.id === first.jobId).superseded, true);
+      assert.equal(detail.jobs.find(j => j.id === second.jobId).blockedByEarlierJob, false);
+    });
   } finally {
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
     await services.close(); await store.close(); await rm(exportRoot, { recursive: true, force: true });

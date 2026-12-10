@@ -18,10 +18,10 @@ npm start
 | HINDSIGHT_URL / HINDSIGHT_API_KEY | 私网 Hindsight API 地址与密钥 |
 | CPA_BASE_URL / CPA_API_KEY | OpenAI 兼容接口地址与密钥；地址通常含 `/v1` |
 | CPA_MODEL | 支持 JSON 输出和 reasoning_effort 的模型 ID；默认 `gpt-5.6-luna`，需按实际接口可用模型配置 |
-| EXPORT_ROOT | 持久化导出目录：手动章节 Markdown、自动消息 JSON；容器用户 UID 1000 可写 |
+| EXPORT_ROOT | 持久化导出目录：手动章节 Markdown、自动消息 JSON；容器用户 UID 1000 可写，需使用支持硬链接（`link`）的本地文件系统 |
 | PORT | 默认 3100 |
 
-可选超时：`RECALL_TIMEOUT_MS=90000`、`ANALYSIS_TIMEOUT_MS=300000`、`OPERATION_TIMEOUT_MS=15000`。
+可选超时：`RECALL_TIMEOUT_MS=90000`、`ANALYSIS_TIMEOUT_MS=300000`、`OPERATION_TIMEOUT_MS=15000`、`PROCESSING_TIMEOUT_MS=1800000`。
 
 将后端保持在私网，通过已认证的同源反向代理连接。Caddy 必须覆盖 `X-Novel-User` 为认证用户名，并覆盖 `X-Novel-Gateway` 为内部令牌。不得把后端端口直接暴露到公网。示意配置：
 
@@ -61,7 +61,7 @@ your-tavern.example {
 | POST `/chats/:vault/context` | 按当前 epoch 召回；支持排除正被续写/重抽的消息 |
 | POST `/chats/:vault/retry` | 重试暂停或失败任务，保留未确认操作的 UUID |
 
-每条消息有固定 `message-<uuid>` document ID，修订以 `update_mode: replace` 入库；删除标记调用 Hindsight 的 [删除 document 接口](https://docs.hindsight.vectorize.io/api-reference/delete-document/)。同条消息的旧操作未确认完成时，新版本和删除任务不能越过它；状态不明时复用持久化 operation ID。独立 advisory lock 保证只有一个聊天 worker 提交任务。即使索引仍在更新，召回也只接受当前有效、已完成索引且来源/版本/标签完整匹配的事实。自动库关闭 observations、temporal 和 graph 检索，避免使用无当前消息来源的推演信息。
+每条消息有固定 `message-<uuid>` document ID，修订以 `update_mode: replace` 入库；删除标记调用 Hindsight 的 [删除 document 接口](https://docs.hindsight.vectorize.io/api-reference/delete-document/)。同条消息的旧操作处于进行中或状态不明时，新版本和删除任务不能越过它；状态不明时复用持久化 operation ID，超时或上游丢失操作会自动暂停以便重试；已确认终态失败（`failed`）的旧版本可被更新的编辑或删除安全替代。独立 advisory lock 保证只有一个聊天 worker 提交任务。即使索引仍在更新，召回也只接受当前有效、已完成索引且来源/版本/标签完整匹配的事实。自动库关闭 observations、temporal 和 graph 检索，避免使用无当前消息来源的推演信息。
 
 PostgreSQL 是主数据，保存不可变定稿、设定历史和持久化同步任务；请做定期备份并验证恢复。Markdown 导出是可重建副本，不能替代数据库备份。导出文件不会覆盖已有不同内容。
 

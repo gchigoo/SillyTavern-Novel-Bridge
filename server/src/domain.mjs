@@ -44,7 +44,8 @@ export function exportParts(novelId, number, revision) {
   return [novelId, 'chapters', String(number), `r${revision}.md`];
 }
 export function markdown(chapter) {
-  return `# ${chapter.title || `第 ${chapter.number} 章`}\n\n<!-- chapter:${chapter.number} revision:${chapter.revision} -->\n\n${chapter.content}\n`;
+  const heading = String(chapter.title || '').replace(/[\r\n]+/g, ' ').trim();
+  return `# ${heading || `第 ${chapter.number} 章`}\n\n<!-- chapter:${chapter.number} revision:${chapter.revision} -->\n\n${chapter.content}\n`;
 }
 export function visibleChapters(chapters, target) {
   const prior = chapters.filter(c => c.number < target).sort((a, b) => a.number - b.number);
@@ -87,12 +88,22 @@ export function buildContext({ novel, chapters, chapterNumber: target, query, fa
   const visible = visibleChapters(chapters, target);
   const state = replayState(chapters, target);
   const summaries = visible.slice(-2).map(c => `[第${c.number}章 r${c.revision}] ${c.summary}`).join('\n');
-  let contextText = `【作者设定】\n${novel.canon || '（未填写）'}\n\n【第${target}章之前的已确认状态】\n${JSON.stringify(state)}\n\n【最近两章定稿摘要】\n${summaries || '（无）'}\n\n【本章大纲】\n${query || '（未填写）'}\n\n【有来源的历史事实】\n`;
-  if (contextText.length > maxChars) throw new AppError(422, 'CONTEXT_BUDGET', '作者设定、状态、摘要及大纲超出上下文预算，请手动精简');
+  const formatBase = stateEntries => `【作者设定】\n${novel.canon || '（未填写）'}\n\n【第${target}章之前的已确认状态】\n${JSON.stringify(stateEntries)}\n\n【最近两章定稿摘要】\n${summaries || '（无）'}\n\n【本章大纲】\n${query || '（未填写）'}\n\n【有来源的历史事实】\n`;
+  let contextText = formatBase(state);
   const sources = [], warnings = [];
+  if (contextText.length > maxChars && state.length) {
+    const compact = state.map(({ evidence: _evidence, ...rest }) => rest);
+    const reduced = formatBase(compact);
+    if (reduced.length <= maxChars) {
+      contextText = reduced;
+      warnings.push('已确认状态较长，已省略状态证据以适配上下文预算');
+    }
+  }
+  if (contextText.length > maxChars) throw new AppError(422, 'CONTEXT_BUDGET', '作者设定、状态、摘要及大纲超出上下文预算，请手动精简');
+  let factsOmitted = false;
   for (const fact of filterFacts(facts, novel.id, chapters, target)) {
     const line = `[第${fact.chapterNumber}章 r${fact.revision}] ${fact.text}\n`;
-    if (contextText.length + line.length > maxChars) { if (!warnings.length) warnings.push('部分检索事实因上下文预算未注入'); continue; }
+    if (contextText.length + line.length > maxChars) { if (!factsOmitted) { factsOmitted = true; warnings.push('部分检索事实因上下文预算未注入'); } continue; }
     contextText += line; sources.push(fact);
   }
   return { contextText, sources, epoch: novel.epoch, warnings };

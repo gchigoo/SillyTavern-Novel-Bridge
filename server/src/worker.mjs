@@ -17,26 +17,57 @@ export async function exportRevision(root, job) {
     catch (error) { if (error.code !== 'EEXIST') throw error; if (await readFile(filename, 'utf8') !== content) throw new ProviderError('export_mismatch'); }
   } finally { await unlink(temporary).catch(() => {}); }
 }
+export function serializeClient(client) {
+  let chain = Promise.resolve();
+  return {
+    query(...args) {
+      const next = chain.then(() => client.query(...args));
+      chain = next.catch(() => {});
+      return next;
+    },
+  };
+}
+export async function runConcurrent(items, concurrency, fn, shouldStop = () => false) {
+  if (!items.length) return;
+  let index = 0;
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(Array.from({ length: limit }, async () => {
+    while (!shouldStop()) {
+      const current = index++;
+      if (current >= items.length) break;
+      await fn(items[current]);
+    }
+  }));
+}
 export class Worker {
-  constructor(store, hindsight, { exportRoot, pollMs = 5000, maxAttempts = 8, retryBaseMs = 1000 } = {}) {
-    Object.assign(this, { store, hindsight, exportRoot, pollMs, maxAttempts, retryBaseMs }); this.running = false; this.stopping = false;
+  constructor(store, hindsight, { exportRoot, pollMs = 5000, maxAttempts = 8, retryBaseMs = 1000, processingTimeoutMs = 1800000, maxInFlight = 20, batchSize = 20, concurrency = 4 } = {}) {
+    Object.assign(this, { store, hindsight, exportRoot, pollMs, maxAttempts, retryBaseMs, processingTimeoutMs, maxInFlight, batchSize, concurrency }); this.running = false; this.stopping = false;
   }
   async tick() {
-    if (this.running) return;
+    if (this.running) return false;
     this.running = true;
-    let c, locked = false;
+    let c, locked = false, releaseError;
     try {
       c = await this.store.pool.connect();
       locked = (await c.query('SELECT pg_try_advisory_lock(784210611) AS locked')).rows[0].locked;
-      if (!locked) return;
+      if (!locked) return false;
+      const inFlight = (await c.query("SELECT count(*)::int AS n FROM nb_jobs WHERE status='processing'")).rows[0].n;
+      const statuses = inFlight < this.maxInFlight ? ['queued', 'processing', 'retry'] : ['processing', 'retry'];
+      const readyFilter = `j.status = ANY($1::text[]) AND j.retry_at<=now()
+        AND NOT EXISTS(SELECT 1 FROM nb_jobs old WHERE old.novel_id=j.novel_id AND old.chapter_no=j.chapter_no AND old.revision<j.revision AND NOT (old.status='synced' OR (old.status='failed' AND old.terminal)))`;
       const { rows } = await c.query(`SELECT j.*,r.title,r.content,r.summary,r.story_time FROM nb_jobs j JOIN nb_revisions r USING(novel_id,chapter_no,revision)
-        WHERE j.status IN ('queued','processing','retry') AND j.retry_at<=now()
-        AND NOT EXISTS(SELECT 1 FROM nb_jobs old WHERE old.novel_id=j.novel_id AND old.chapter_no=j.chapter_no AND old.revision<j.revision AND old.status<>'synced')
-        ORDER BY j.retry_at,j.created_at,j.id LIMIT 10`);
-      for (const job of rows) { if (this.stopping) break; await this.process(c, job); }
+        WHERE ${readyFilter}
+        ORDER BY (j.status='processing'),j.retry_at,j.created_at,j.id LIMIT $2`, [statuses, this.batchSize]);
+      // Every selected job belongs to a distinct (novel_id, chapter_no) due to NOT EXISTS.
+      const db = serializeClient(c);
+      await runConcurrent(rows, this.concurrency, job => this.process(db, job), () => this.stopping);
+      if (this.stopping || rows.length < this.batchSize) return false;
+      const nextInFlight = (await c.query("SELECT count(*)::int AS n FROM nb_jobs WHERE status='processing'")).rows[0].n;
+      const nextStatuses = nextInFlight < this.maxInFlight ? ['queued', 'processing', 'retry'] : ['processing', 'retry'];
+      return (await c.query(`SELECT EXISTS(SELECT 1 FROM nb_jobs j WHERE ${readyFilter}) AS more`, [nextStatuses])).rows[0].more;
     } finally {
-      if (locked) await c.query('SELECT pg_advisory_unlock(784210611)').catch(() => {});
-      c?.release(); this.running = false;
+      if (locked) await c.query('SELECT pg_advisory_unlock(784210611)').catch(error => { releaseError = error; });
+      c?.release(releaseError); this.running = false;
     }
   }
   async process(c, job) {
@@ -52,8 +83,13 @@ export class Worker {
       if (['failed', 'cancelled'].includes(status)) {
         await c.query(`UPDATE nb_jobs SET status='failed',terminal=true,error=$2 WHERE id=$1`, [job.id, `operation_${status}`]); return;
       }
-      if (status === 'not_found') { await this.hindsight.ensureBank(job.novel_id); await this.hindsight.retain(job); }
-      await c.query(`UPDATE nb_jobs SET status='processing',error=NULL,retry_at=now()+($2::double precision * interval '1 millisecond') WHERE id=$1`, [job.id, this.pollMs]);
+      if (status === 'not_found') {
+        if (job.submitted_at !== null && job.submitted_at !== undefined) throw new ProviderError('operation_missing');
+        await this.hindsight.ensureBank(job.novel_id); await this.hindsight.retain(job);
+      } else if (job.submitted_at && Date.now() - new Date(job.submitted_at).getTime() >= this.processingTimeoutMs) {
+        await c.query(`UPDATE nb_jobs SET status='paused',error='operation_timeout',retry_at=now() WHERE id=$1`, [job.id]); return;
+      }
+      await c.query(`UPDATE nb_jobs SET status='processing',error=NULL,submitted_at=COALESCE(submitted_at,now()),retry_at=now()+($2::double precision * interval '1 millisecond') WHERE id=$1`, [job.id, this.pollMs]);
     } catch (error) {
       const attempts = job.attempts + 1;
       const category = error instanceof ProviderError ? error.category : 'worker_failure';
@@ -63,8 +99,9 @@ export class Worker {
   start() {
     this.stopping = false;
     const loop = async () => {
-      try { await this.tick(); } catch { console.error('novel_bridge_worker_database_unavailable'); }
-      if (!this.stopping) this.timer = setTimeout(loop, this.pollMs);
+      let hasMore = false;
+      try { hasMore = !!(await this.tick()); } catch (error) { console.error('novel_bridge_worker_database_unavailable', { worker: this.constructor.name, code: error?.code || error?.name || 'Error' }); }
+      if (!this.stopping) this.timer = setTimeout(loop, hasMore ? Math.min(this.pollMs, 100) : this.pollMs);
     };
     this.loopPromise = loop();
   }

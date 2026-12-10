@@ -3,15 +3,19 @@ import { timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { AppError, parse, schemas, uuid, chapterNumber, markdown } from './domain.mjs';
 import { Store } from './store.mjs';
-import { Hindsight, Analyzer, contextFor } from './hindsight.mjs';
+import { Hindsight, Analyzer, contextFor, analysisFailure } from './hindsight.mjs';
 import { Worker } from './worker.mjs';
 import { ChatStore, ChatHindsight, ChatWorker, mountChatRoutes } from './chat-memory.mjs';
 
 export function createApp({ store, hindsight, analyzer, chatHindsight = new ChatHindsight(hindsight), gatewaySecret, publicOrigin }) {
-  if (!gatewaySecret || gatewaySecret.length < 24 || !publicOrigin) throw new Error('Missing required gateway configuration');
+  let normalizedOrigin = '';
+  try { normalizedOrigin = new URL(publicOrigin).origin; } catch {}
+  if (!gatewaySecret || gatewaySecret.length < 24 || !publicOrigin || normalizedOrigin !== publicOrigin) throw new Error('Missing or invalid gateway configuration');
   const app = express(); app.disable('x-powered-by');
   app.get('/healthz', async (_req, res) => { try { await store.pool.query('SELECT 1'); res.json({ status: 'ok' }); } catch { res.status(503).json({ status: 'unavailable' }); } });
-  app.use('/novel-bridge/api', (req, _res, next) => {
+  app.use('/novel-bridge/api', (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    res.set('X-Content-Type-Options', 'nosniff');
     const provided = req.get('X-Novel-Gateway') || '';
     const a = Buffer.from(provided), b = Buffer.from(gatewaySecret);
     if (a.length !== b.length || !timingSafeEqual(a, b)) throw new AppError(401, 'UNAUTHORIZED', '身份验证失败');
@@ -21,7 +25,7 @@ export function createApp({ store, hindsight, analyzer, chatHindsight = new Chat
     if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && (req.get('Origin') !== publicOrigin || !req.is('application/json'))) throw new AppError(403, 'CSRF_REJECTED', '请求来源或格式无效');
     next();
   });
-  app.use('/novel-bridge/api', express.json({ limit: '2mb' }));
+  app.use('/novel-bridge/api', express.json({ limit: '4mb' }));
   const router = express.Router();
   mountChatRoutes(router, new ChatStore(store), chatHindsight);
   router.param('id', (req, _res, next, value) => { req.novelId = parse(uuid, value); next(); });
@@ -41,7 +45,7 @@ export function createApp({ store, hindsight, analyzer, chatHindsight = new Chat
     const input = parse(schemas.analyze, req.body);
     const context = await contextFor(store, hindsight, req.owner, req.novelId, { chapterNumber: input.chapterNumber, query: input.query || '' });
     let result;
-    try { result = await analyzer.analyze(context.contextText, input.content); } catch { throw new AppError(502, 'ANALYSIS_FAILED', '一致性检查失败，可稍后重试或手动填写摘要和状态变更'); }
+    try { result = await analyzer.analyze(context.contextText, input.content); } catch (error) { throw analysisFailure(error); }
     await store.checkEpoch(req.owner, req.novelId, context.epoch);
     res.json({ ...result, warnings: [...context.warnings, ...result.warnings] });
   });
@@ -52,11 +56,11 @@ export function createApp({ store, hindsight, analyzer, chatHindsight = new Chat
   });
   app.use('/novel-bridge/api', router);
   app.use('/novel-bridge/api', (_req, _res, next) => next(new AppError(404, 'NOT_FOUND', '接口不存在')));
-  app.use((error, _req, res, _next) => {
+  app.use((error, req, res, _next) => {
     if (error instanceof AppError) return res.status(error.status).json({ error: { code: error.code, message: error.message, ...(error.details ? { details: error.details } : {}) } });
     if (error.type === 'entity.too.large') return res.status(413).json({ error: { code: 'BODY_TOO_LARGE', message: '请求过大' } });
     if (error instanceof SyntaxError && error.status === 400) return res.status(400).json({ error: { code: 'INVALID_JSON', message: 'JSON 格式无效' } });
-    console.error('novel_bridge_request_failed');
+    console.error('novel_bridge_request_failed', { method: req.method, path: req.path, code: error?.code || error?.name || 'Error' });
     res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: '服务暂时不可用' } });
   });
   return app;
@@ -67,12 +71,23 @@ export async function start(env = process.env) {
   const hindsight = new Hindsight({ url: env.HINDSIGHT_URL, key: env.HINDSIGHT_API_KEY, recallTimeout: Number(env.RECALL_TIMEOUT_MS || 90000), operationTimeout: Number(env.OPERATION_TIMEOUT_MS || 15000) });
   const analyzer = new Analyzer({ url: env.CPA_BASE_URL, key: env.CPA_API_KEY, model: env.CPA_MODEL || 'gpt-5.6-luna', timeout: Number(env.ANALYSIS_TIMEOUT_MS || 300000) });
   const app = createApp({ store, hindsight, analyzer, gatewaySecret: env.GATEWAY_SECRET, publicOrigin: env.PUBLIC_ORIGIN });
-  const worker = new Worker(store, hindsight, { exportRoot: env.EXPORT_ROOT });
-  const chatWorker = new ChatWorker(new ChatStore(store), new ChatHindsight(hindsight), { exportRoot: env.EXPORT_ROOT });
+  const processingTimeoutMs = Number(env.PROCESSING_TIMEOUT_MS || 1800000);
+  const worker = new Worker(store, hindsight, { exportRoot: env.EXPORT_ROOT, processingTimeoutMs });
+  const chatWorker = new ChatWorker(new ChatStore(store), new ChatHindsight(hindsight), { exportRoot: env.EXPORT_ROOT, processingTimeoutMs });
   const server = app.listen(Number(env.PORT || 3100), '0.0.0.0', () => { worker.start(); chatWorker.start(); });
   let stopping = false;
-  const stop = async () => { if (stopping) return; stopping = true; server.close(); await Promise.all([worker.stop(), chatWorker.stop()]); await store.close(); };
+  const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    const closed = new Promise(resolve => server.close(() => resolve()));
+    server.closeIdleConnections?.();
+    await Promise.all([closed, worker.stop(), chatWorker.stop()]);
+    await store.close();
+  };
   process.once('SIGTERM', stop); process.once('SIGINT', stop);
-  return { app, store, worker, server, stop };
+  return { app, store, worker, chatWorker, server, stop };
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) start().catch(() => { console.error('novel_bridge_start_failed'); process.exitCode = 1; });
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) start().catch(error => {
+  console.error('novel_bridge_start_failed', { code: error?.code || error?.name || 'Error', ...(/^Missing/.test(error?.message || '') ? { message: error.message } : {}) });
+  process.exitCode = 1;
+});

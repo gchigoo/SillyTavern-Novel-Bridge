@@ -8,13 +8,17 @@ const chapterView = r => ({ number: r.chapter_no, title: r.title, revision: r.re
 const chapterQuery = `SELECT r.*, c.needs_review FROM nb_chapters c JOIN nb_revisions r ON (r.novel_id,r.chapter_no,r.revision)=(c.novel_id,c.chapter_no,c.active_revision) WHERE c.novel_id=$1`;
 const contextQuery = chapterQuery.replace('r.*', 'r.chapter_no,r.title,r.revision,r.summary,r.state_delta,r.story_time');
 export class Store {
-  constructor(connectionString, options = {}) { this.pool = new pg.Pool({ connectionString, max: 8, ...options }); }
+  constructor(connectionString, options = {}) {
+    this.pool = new pg.Pool({ connectionString, max: 8, connectionTimeoutMillis: 10000, idleTimeoutMillis: 30000, ...options });
+    this.pool.on('error', error => { console.error('novel_bridge_pg_pool_error', { code: error?.code || error?.name || 'Error' }); });
+  }
   async migrate() { await this.pool.query(await readFile(new URL('./schema.sql', import.meta.url), 'utf8')); }
   async close() { await this.pool.end(); }
   async transaction(fn, isolation = '') {
     const c = await this.pool.connect();
+    let releaseError;
     try { await c.query(`BEGIN ${isolation}`); const value = await fn(c); await c.query('COMMIT'); return value; }
-    catch (error) { await c.query('ROLLBACK').catch(() => {}); throw error; } finally { c.release(); }
+    catch (error) { await c.query('ROLLBACK').catch(rollbackError => { releaseError = rollbackError; }); throw error; } finally { c.release(releaseError); }
   }
   async owned(c, owner, id, lock = '') {
     const { rows } = await c.query(`SELECT * FROM nb_novels WHERE id=$1 AND owner=$2 ${lock}`, [id, owner]);
@@ -34,8 +38,17 @@ export class Store {
     return this.transaction(async c => {
       const novel = novelView(await this.owned(c, owner, id));
       const chapters = (await c.query(contextQuery + ' ORDER BY c.chapter_no', [id])).rows.map(chapterView);
-      const jobs = (await c.query(`SELECT j.*, EXISTS(SELECT 1 FROM nb_jobs old WHERE old.novel_id=j.novel_id AND old.chapter_no=j.chapter_no AND old.revision<j.revision AND old.status<>'synced') AS blocked FROM nb_jobs j WHERE novel_id=$1 ORDER BY chapter_no,revision`, [id])).rows.map(j => ({ id: j.id, chapterNumber: j.chapter_no, revision: j.revision, status: j.status, attempts: j.attempts, ...(j.error ? { error: j.error } : {}), blockedByEarlierJob: j.blocked }));
-      return { novel, chapters: chapters.map(c => ({ number: c.number, title: c.title, revision: c.revision, needsReview: c.needsReview, summary: c.summary, syncStatus: jobs.find(j => j.chapterNumber === c.number && j.revision === c.revision)?.status || 'queued' })), jobs };
+      const chapterStatuses = new Map((await c.query(`SELECT j.chapter_no,j.revision,j.status FROM nb_chapters c JOIN nb_jobs j ON (j.novel_id,j.chapter_no,j.revision)=(c.novel_id,c.chapter_no,c.active_revision) WHERE c.novel_id=$1`, [id])).rows.map(r => [`${r.chapter_no}:${r.revision}`, r.status]));
+      const jobs = (await c.query(`WITH visible AS (
+          SELECT j.* FROM nb_jobs j WHERE j.novel_id=$1 AND j.status<>'synced'
+          UNION ALL
+          (SELECT j.* FROM nb_jobs j WHERE j.novel_id=$1 AND j.status='synced' ORDER BY j.created_at DESC,j.id DESC LIMIT 100)
+        )
+        SELECT j.*,
+          EXISTS(SELECT 1 FROM nb_jobs old WHERE old.novel_id=j.novel_id AND old.chapter_no=j.chapter_no AND old.revision<j.revision AND NOT (old.status='synced' OR (old.status='failed' AND old.terminal))) AS blocked,
+          EXISTS(SELECT 1 FROM nb_jobs newer WHERE newer.novel_id=j.novel_id AND newer.chapter_no=j.chapter_no AND newer.revision>j.revision AND newer.status<>'queued') AS superseded
+        FROM visible j ORDER BY j.chapter_no,j.revision`, [id])).rows.map(j => ({ id: j.id, chapterNumber: j.chapter_no, revision: j.revision, status: j.status, attempts: j.attempts, ...(j.error ? { error: j.error } : {}), blockedByEarlierJob: j.blocked, ...(j.superseded && j.status === 'failed' && j.terminal ? { superseded: true } : {}) }));
+      return { novel, chapters: chapters.map(c => ({ number: c.number, title: c.title, revision: c.revision, needsReview: c.needsReview, summary: c.summary, syncStatus: chapterStatuses.get(`${c.number}:${c.revision}`) || 'queued' })), jobs };
     }, 'ISOLATION LEVEL REPEATABLE READ READ ONLY');
   }
   async chapter(owner, id, number) {
@@ -87,7 +100,11 @@ export class Store {
       if (j.status === 'synced') return { status: 'synced' };
       // The worker owns in-flight jobs; a manual retry never resets an active submission.
       if (['queued', 'processing', 'retry'].includes(j.status)) return { status: j.status };
-      await c.query(`UPDATE nb_jobs SET status='queued',operation_id=$2,attempts=0,error=NULL,retry_at=now(),terminal=false WHERE id=$1`, [jobId, j.terminal ? randomUUID() : j.operation_id]);
+      if (j.status === 'failed' && j.terminal) {
+        const newer = (await c.query(`SELECT 1 FROM nb_jobs WHERE novel_id=$1 AND chapter_no=$2 AND revision>$3 AND status<>'queued' LIMIT 1`, [id, j.chapter_no, j.revision])).rows.length;
+        if (newer) throw new AppError(409, 'JOB_SUPERSEDED', '该失败版本已被更新版本替代，无需重试');
+      }
+      await c.query(`UPDATE nb_jobs SET status='queued',operation_id=$2,attempts=0,error=NULL,retry_at=now(),submitted_at=NULL,terminal=false WHERE id=$1`, [jobId, j.terminal ? randomUUID() : j.operation_id]);
       return { status: 'queued' };
     });
   }

@@ -133,6 +133,51 @@ test('automatic memory HTTP and durable PostgreSQL reconciliation with real HTTP
       const sent = state.retains[0].body.items[0]; assert.equal(sent.update_mode, 'replace'); assert.equal(sent.document_id, `message-${a.id}`);
       assert.equal(state.banks.at(-1).body.enable_observations, false);
     });
+    await t.test('terminal-failed chat revision does not deadlock later edit or delete, and bulk retry skips superseded failures', async () => {
+      await reset(); const id = await open(), a = message('敏感草稿'); await stage(id, [a]); await sync(id, 0, [a]);
+      await worker().tick();
+      const r1 = (await jobs(id))[0];
+      state.operations.get(r1.operation_id).status = 'failed';
+      await worker().tick();
+      assert.equal((await jobs(id))[0].status, 'failed');
+      // Delete the failed message -> r2 should run cleanly without being deadlocked by r1.
+      await sync(id, 1, []);
+      await worker().tick();
+      const all = await jobs(id);
+      assert.equal(all[0].status, 'failed');
+      assert.equal(all[1].status, 'synced');
+      assert.equal(state.deletes.length, 1);
+      // Bulk retry must not revive superseded r1.
+      const retried = await request(`/chats/${id}/retry`, {});
+      assert.equal(retried.body.retried, 0);
+      assert.equal((await jobs(id))[0].status, 'failed');
+    });
+    await t.test('disappeared chat retain pauses with operation_missing instead of looping infinitely', async () => {
+      await reset(); const id = await open(), a = message(); await stage(id, [a]); await sync(id, 0, [a]);
+      await worker().tick();
+      assert.equal(state.retains.length, 1);
+      state.operations.clear();
+      await worker().tick(); await worker().tick();
+      assert.equal((await jobs(id))[0].status, 'paused');
+      assert.equal((await jobs(id))[0].error, 'operation_missing');
+      assert.equal(state.retains.length, 1);
+    });
+    await t.test('open returns manifest state directly and concurrent worker deduplicates bank setup across batch', async () => {
+      await reset();
+      const id = randomUUID();
+      const created = await request('/chats', { id, binding: 'a'.repeat(64) });
+      assert.equal(created.status, 200);
+      assert.deepEqual(created.body, { id, epoch: 0, entries: [] });
+      const msgs = Array.from({ length: 6 }, (_, i) => message(`并发消息 ${i}`));
+      await stage(id, msgs); await sync(id, 0, msgs);
+      const reopened = await request('/chats', { id, binding: 'a'.repeat(64) });
+      assert.equal(reopened.body.epoch, 1);
+      assert.equal(reopened.body.entries.length, 6);
+      state.banks.length = 0;
+      await worker().tick();
+      assert.equal(state.retains.length, 6);
+      assert.equal(state.banks.length, 1);
+    });
   } finally {
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
     await services.close(); await store.close(); await rm(exportRoot, { recursive: true, force: true });
