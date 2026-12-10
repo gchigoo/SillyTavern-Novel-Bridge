@@ -36,9 +36,11 @@ test('unchanged finalization payload reuses request ID; changed draft or base re
   assert.equal(identity.forPayload({ content: '新稿', expectedRevision: 0 }), '2');
   assert.equal(identity.forPayload({ content: '新稿', expectedRevision: 1 }), '3');
 });
-test('editable deltas reject malformed shape and allow explicit deletion', () => {
+test('editable deltas reject malformed shape and invalid JSON with friendly message and allow explicit deletion', () => {
   assert.deepEqual(parseStateDelta('[{"entity":"人","field":"伤","value":null,"evidence":"痊愈"}]'), [{ entity: '人', field: '伤', value: null, evidence: '痊愈' }]);
-  assert.throws(() => parseStateDelta('{}')); assert.throws(() => parseStateDelta('[{"entity":"人"}]'));
+  assert.throws(() => parseStateDelta('{}'), /状态变更须为/);
+  assert.throws(() => parseStateDelta('[{"entity":"人"}]'), /状态变更须为/);
+  assert.throws(() => parseStateDelta('{not-json'), /状态变更须为/);
 });
 test('browser source hash matches exact UTF-8 draft', async () => {
   assert.equal(await draftHash('abc'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');

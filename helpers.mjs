@@ -23,7 +23,9 @@ export class FinalizationIdentity {
   forPayload(payload) { const key = stablePayload(payload); if (key !== this.key) { this.key = key; this.id = this.randomId(); } return this.id; }
 }
 export function parseStateDelta(text) {
-  const value = JSON.parse(text || '[]');
+  let value;
+  try { value = JSON.parse(text || '[]'); }
+  catch { throw new Error('状态变更须为 entity、field、value、evidence 对象的 JSON 数组'); }
   if (!Array.isArray(value) || value.length > 200 || value.some(item => !item || typeof item.entity !== 'string' || !item.entity || item.entity.length > 100 || typeof item.field !== 'string' || !item.field || item.field.length > 100 || !(item.value === null || typeof item.value === 'string' && item.value.length <= 2000) || typeof item.evidence !== 'string' || item.evidence.length > 2000 || Object.keys(item).some(k => !['entity', 'field', 'value', 'evidence'].includes(k)))) throw new Error('状态变更须为 entity、field、value、evidence 对象的 JSON 数组');
   return value;
 }

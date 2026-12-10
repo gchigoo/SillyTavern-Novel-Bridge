@@ -5,6 +5,19 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const supported = type => ['normal', 'continue', 'regenerate', 'swipe'].includes(type || 'normal');
 export const bodyOf = message => ({ role: message.is_user ? 'user' : 'assistant', name: String(message.name ?? ''), content: String(message.mes ?? '') });
 export const bodyHash = body => draftHash(JSON.stringify([body.role, body.name, body.content]));
+const hashCache = new WeakMap();
+const getCachedHash = (message, body) => {
+  const cached = hashCache.get(message);
+  return cached && cached.role === body.role && cached.name === body.name && cached.content === body.content ? cached.hash : null;
+};
+async function cachedBodyHash(message, body) {
+  const hit = getCachedHash(message, body);
+  if (hit) return hit;
+  const hash = await bodyHash(body);
+  hashCache.set(message, { role: body.role, name: body.name, content: body.content, hash });
+  return hash;
+}
+const sameEntries = (a, b) => a.length === b.length && a.every((item, i) => item.id === b[i].id && item.hash === b[i].hash);
 const usable = m => !m.is_system && !m.extra?.tool_invocations && typeof m.mes === 'string' && m.mes.trim() && m.mes !== '...';
 const stale = () => new Error('聊天已变化，本次记忆操作已取消');
 const variant = m => JSON.stringify([m.swipe_id ?? 0, m.gen_started ? String(new Date(m.gen_started).getTime()) : '']);
@@ -18,6 +31,64 @@ const acceptBody = (data, candidate, hash) => {
   data.completedHash = hash;
 };
 
+// Read only the first object (chat metadata header) from ST's JSON array response
+// so long fiction chats do not download and JSON-parse megabytes on every turn.
+async function readFirstJsonArrayElement(response, maxBytes = 2 * 1024 * 1024) {
+  if (!response.body?.getReader) {
+    const data = await response.json();
+    return data?.[0];
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let text = '', bytes = 0, start = -1, depth = 0, inString = false, escaped = false, openedArray = false, scanned = 0;
+  try {
+    while (true) {
+      const part = await reader.read();
+      if (part.done) { text += decoder.decode(); }
+      else {
+        bytes += part.value.length;
+        if (bytes > maxBytes) { await reader.cancel().catch(() => {}); return undefined; }
+        text += decoder.decode(part.value, { stream: true });
+      }
+      for (; scanned < text.length; scanned++) {
+        const ch = text[scanned];
+        if (!openedArray) {
+          if (/\s/.test(ch)) continue;
+          if (ch !== '[') { await reader.cancel().catch(() => {}); return undefined; }
+          openedArray = true;
+          continue;
+        }
+        if (start < 0) {
+          if (/\s/.test(ch)) continue;
+          if (ch === ']' || ch !== '{') { await reader.cancel().catch(() => {}); return undefined; }
+          start = scanned; depth = 1;
+          continue;
+        }
+        if (inString) {
+          if (escaped) { escaped = false; continue; }
+          if (ch === '\\') { escaped = true; continue; }
+          if (ch === '"') inString = false;
+          continue;
+        }
+        if (ch === '"') { inString = true; continue; }
+        if (ch === '{') { depth++; continue; }
+        if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            const slice = text.slice(start, scanned + 1);
+            await reader.cancel().catch(() => {});
+            return JSON.parse(slice);
+          }
+        }
+      }
+      if (part.done) break;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return undefined;
+}
+
 // saveMetadata() in ST can resolve without writing. Read the persisted header
 // through ST's authenticated API before allowing generation to begin.
 export async function verifyChatCheckpoint(c, expected, request = fetch) {
@@ -28,8 +99,8 @@ export async function verifyChatCheckpoint(c, expected, request = fetch) {
     body: JSON.stringify(group ? { id: c.chatId } : { ch_name: character.name || c.name2 || '', file_name: c.chatId, avatar_url: character.avatar }),
   });
   if (!response.ok) return false;
-  const data = await response.json(), saved = data?.[0]?.chat_metadata?.[FIELD];
-  return saved?.id === expected.id && saved.binding === expected.binding && saved.pending?.id === expected.pending.id && JSON.stringify(saved.pending.entries) === JSON.stringify(expected.pending.entries);
+  const first = await readFirstJsonArrayElement(response), saved = first?.chat_metadata?.[FIELD];
+  return saved?.id === expected.id && saved?.binding === expected.binding && saved?.pending?.id === expected.pending.id && JSON.stringify(saved?.pending?.entries) === JSON.stringify(expected.pending.entries);
 }
 
 // This controller uses ST's existing generation and event pipeline. It never calls
@@ -43,7 +114,7 @@ export class ChatMemory {
     const c = this.context();
     // ST 1.19 gives each chat a persistent integrity UUID, including group chats.
     // It survives avatar rename; a group speaker never participates in identity.
-    const identity = c.chatMetadata.integrity || (isGroup(c) ? '' : (c.characters?.[c.characterId]?.avatar ?? c.characterId ?? ''));
+    const identity = c.chatMetadata?.integrity || (isGroup(c) ? '' : (c.characters?.[c.characterId]?.avatar ?? c.characterId ?? ''));
     return c.chatId ? JSON.stringify([isGroup(c) ? String(c.groupId) : '', String(identity), String(c.chatId)]) : '';
   }
   settings() {
@@ -55,9 +126,9 @@ export class ChatMemory {
     }
     return s;
   }
-  enabled() { return !!this.key() && !!this.settings().enabled; }
+  enabled() { return !!this.key() && !!this.context().chatMetadata && !!this.settings().enabled; }
   ticket() { return { key: this.key(), version: this.version, id: this.settings().id }; }
-  valid(t) { const s = this.context().chatMetadata[FIELD]; return !!s?.enabled && t.key === this.key() && t.version === this.version && t.id === s.id && s.binding === t.key; }
+  valid(t) { const s = this.context().chatMetadata?.[FIELD]; return !!s?.enabled && t.key === this.key() && t.version === this.version && t.id === s.id && s.binding === t.key; }
   check(t) { if (!this.valid(t)) throw stale(); }
   enqueue(action) {
     const task = this.tail.then(action);
@@ -66,16 +137,21 @@ export class ChatMemory {
   }
   clear() { this.setPrompt(''); }
   async toggle(enabled) {
-    this.settings().enabled = enabled; this.version++; this.clear();
+    if (enabled && (!this.key() || !this.context().chatMetadata)) { this.changed(false); throw new Error('请先打开一个聊天'); }
+    if (!this.key() || !this.context().chatMetadata) {
+      this.version++; this.clear(); clearTimeout(this.timer); clearTimeout(this.finishTimer); clearTimeout(this.startWatchdog);
+      this.generation = null; this.changed(false); return;
+    }
+    this.settings().enabled = enabled; this.version++; this.clear(); clearTimeout(this.startWatchdog);
     this.context().saveMetadataDebounced(); this.changed(enabled);
     if (enabled) await this.chatChanged();
-    else { clearTimeout(this.timer); this.report('当前聊天已关闭自动记忆'); }
+    else { clearTimeout(this.timer); clearTimeout(this.finishTimer); this.generation = null; this.report('当前聊天已关闭自动记忆'); }
   }
   async snapshot(t) {
     this.check(t);
     const c = this.context(), messages = [], seen = new Set(); let dirty = false;
-    // Capture values before awaits; a fingerprint guards any edits during hashing.
-    const fingerprint = this.fingerprint();
+    // Capture immutable string references before awaits; avoids copying megabytes of text.
+    const fingerprint = this.captureFingerprint();
     for (const source of c.chat) {
       if (!usable(source)) continue;
       if (!uuid.test(source[FIELD]?.id) || seen.has(source[FIELD].id)) {
@@ -89,46 +165,89 @@ export class ChatMemory {
     if (messages.length > 10000) throw new Error('单个聊天最多同步 10000 条消息，请创建后续聊天');
     const result = [];
     for (const message of messages) {
-      const hash = await bodyHash(message);
+      const hash = getCachedHash(message.source, message) ?? await cachedBodyHash(message.source, message);
       if (message.source[FIELD].interrupted !== variant(message.source) && !message.source[FIELD].rejected?.includes(hash) && !incomplete(message.source[FIELD], variant(message.source), hash)) {
         const { source: _source, ...body } = message; result.push({ ...body, hash });
       }
     }
     this.check(t);
-    if (fingerprint !== this.fingerprint()) throw stale();
+    if (!this.sameFingerprint(fingerprint)) throw stale();
     if (dirty) { await c.saveChat(); this.check(t); }
     return { messages: result, entries: result.map(({ id, hash }) => ({ id, hash })), fingerprint };
+  }
+  captureFingerprint() {
+    return this.context().chat.map(m => {
+      const data = m[FIELD];
+      return {
+        is_user: !!m.is_user, is_system: !!m.is_system, tool: !!m.extra?.tool_invocations,
+        name: m.name, mes: m.mes, variant: variant(m),
+        interrupted: data?.interrupted,
+        rejected: data?.rejected ? JSON.stringify(data.rejected) : '',
+        incomplete: data?.incomplete ? JSON.stringify(data.incomplete) : '',
+      };
+    });
+  }
+  sameFingerprint(snapshot) {
+    const chat = this.context().chat;
+    if (chat.length !== snapshot.length) return false;
+    for (let i = 0; i < chat.length; i++) {
+      const m = chat[i], prev = snapshot[i], data = m[FIELD];
+      if (
+        !!m.is_user !== prev.is_user || !!m.is_system !== prev.is_system || !!m.extra?.tool_invocations !== prev.tool ||
+        m.name !== prev.name || m.mes !== prev.mes || variant(m) !== prev.variant ||
+        data?.interrupted !== prev.interrupted ||
+        (data?.rejected ? JSON.stringify(data.rejected) : '') !== prev.rejected ||
+        (data?.incomplete ? JSON.stringify(data.incomplete) : '') !== prev.incomplete
+      ) return false;
+    }
+    return true;
   }
   fingerprint() { return JSON.stringify(this.context().chat.map(m => [!!m.is_user, !!m.is_system, !!m.extra?.tool_invocations, m.name, m.mes, variant(m), m[FIELD]?.rejected, m[FIELD]?.interrupted, m[FIELD]?.incomplete])); }
   async connect(t) {
     if (this.remote?.id === t.id) return;
-    await this.request('/chats', { id: t.id, binding: await draftHash(t.key) }); this.check(t);
-    const state = await this.request(`/chats/${t.id}`); this.check(t);
+    const opened = await this.request('/chats', { id: t.id, binding: await draftHash(t.key) }); this.check(t);
+    const state = Number.isInteger(opened?.epoch) && Array.isArray(opened?.entries) ? opened : await this.request(`/chats/${t.id}`);
+    this.check(t);
     this.remote = { id: t.id, epoch: state.epoch, entries: state.entries };
   }
   async synchronize(t) {
     this.check(t);
     const snap = await this.snapshot(t);
     await this.connect(t); this.check(t);
+    if (!this.sameFingerprint(snap.fingerprint)) throw stale();
+    if (sameEntries(this.remote.entries, snap.entries)) {
+      this.report(`已同步 ${snap.entries.length} 条当前消息`);
+      return { ...snap, epoch: this.remote.epoch };
+    }
     const known = new Map(this.remote.entries.map(e => [e.id, e.hash]));
     const missing = snap.messages.filter(m => known.get(m.id) !== m.hash);
+    const chunks = [];
     let chunk = [], size = 0;
-    const upload = async () => {
-      if (!chunk.length) return;
-      this.check(t); if (snap.fingerprint !== this.fingerprint()) throw stale();
-      await this.request(`/chats/${t.id}/stage`, { messages: chunk }); this.check(t); chunk = []; size = 0;
-    };
     for (const message of missing) {
       const bytes = new TextEncoder().encode(JSON.stringify(message)).length;
-      if (chunk.length && (chunk.length >= 20 || size + bytes > 1000000)) await upload();
+      if (chunk.length && (chunk.length >= 20 || size + bytes > 1000000)) { chunks.push(chunk); chunk = []; size = 0; }
       chunk.push(message); size += bytes;
     }
-    await upload(); this.check(t);
-    if (snap.fingerprint !== this.fingerprint()) throw stale();
+    if (chunk.length) chunks.push(chunk);
+    if (chunks.length) {
+      let cursor = 0;
+      const concurrency = Math.min(3, chunks.length);
+      await Promise.all(Array.from({ length: concurrency }, async () => {
+        while (true) {
+          const current = cursor++;
+          if (current >= chunks.length) break;
+          this.check(t); if (!this.sameFingerprint(snap.fingerprint)) throw stale();
+          await this.request(`/chats/${t.id}/stage`, { messages: chunks[current] });
+          this.check(t);
+        }
+      }));
+    }
+    this.check(t);
+    if (!this.sameFingerprint(snap.fingerprint)) throw stale();
     const result = await this.request(`/chats/${t.id}/sync`, { expectedEpoch: this.remote.epoch, entries: snap.entries });
     this.check(t);
     this.remote = { id: t.id, epoch: result.epoch, entries: snap.entries };
-    if (snap.fingerprint !== this.fingerprint()) throw stale();
+    if (!this.sameFingerprint(snap.fingerprint)) throw stale();
     this.report(`已保存 ${snap.entries.length} 条当前消息，记忆索引在后台更新`);
     return { ...snap, epoch: result.epoch };
   }
@@ -144,7 +263,7 @@ export class ChatMemory {
     for (const message of c.chat) {
       if (!usable(message) || message.is_user) continue;
       message[FIELD] ||= { id: crypto.randomUUID() };
-      const data = message[FIELD], hash = await bodyHash(bodyOf(message)); this.check(t);
+      const data = message[FIELD], hash = await cachedBodyHash(message, bodyOf(message)); this.check(t);
       if (before.get(data.id) === hash || accepted.get(data.id) === hash || data.completedHash === hash) continue;
       data.interrupted = variant(message);
       data.rejected = [...new Set([...(data.rejected || []), hash])];
@@ -153,7 +272,7 @@ export class ChatMemory {
     await c.saveChat(); this.check(t);
   }
   async chatChanged() {
-    this.version++; this.clear(); clearTimeout(this.timer); clearTimeout(this.finishTimer);
+    this.version++; this.clear(); clearTimeout(this.timer); clearTimeout(this.finishTimer); clearTimeout(this.startWatchdog);
     this.remote = null; this.generation = null;
     this.changed(this.enabled());
     if (!this.enabled()) { this.report('启用后，发送与生成仍使用 ST 当前角色卡、世界书和模型'); return; }
@@ -168,9 +287,14 @@ export class ChatMemory {
   }
   start(type, _options, dryRun) {
     if (dryRun || !supported(type) || !this.enabled()) return;
-    this.clear(); clearTimeout(this.timer); clearTimeout(this.finishTimer);
+    this.clear(); clearTimeout(this.timer); clearTimeout(this.finishTimer); clearTimeout(this.startWatchdog);
     // Preserve received results through automatic continuation/tool recursion.
-    this.generation = { key: this.key(), stopped: false, accepted: this.generation?.accepted || new Map() };
+    const g = this.generation = { key: this.key(), stopped: false, intercepted: false, accepted: this.generation?.accepted || new Map() };
+    // Release stale generation lock if an earlier extension's interceptor aborts before ours runs.
+    this.startWatchdog = setTimeout(() => {
+      if (this.generation === g && !g.intercepted && !this.context().streamingProcessor) this.generation = null;
+    }, 15000);
+    this.startWatchdog.unref?.();
   }
   received(index) {
     const g = this.generation, c = this.context(), message = c.chat[index];
@@ -182,12 +306,18 @@ export class ChatMemory {
     const data = message[FIELD], body = bodyOf(message), t = this.ticket(), candidate = variant(message);
     const baseline = this.settings().pending?.entries.find(e => e.id === data.id)?.hash;
     return this.enqueue(async () => {
-      const hash = await bodyHash(body); if (!this.valid(t)) return;
-      if (complete) { g?.accepted.set(data.id, hash); acceptBody(data, candidate, hash); }
-      else if (hash !== baseline) {
+      const hash = await cachedBodyHash(message, body); if (!this.valid(t)) return;
+      let changed = false;
+      if (complete) { g?.accepted.set(data.id, hash); acceptBody(data, candidate, hash); changed = true; }
+      else if (hash !== baseline && hash !== data.completedHash) {
         data.interrupted = candidate; data.rejected = [...new Set([...(data.rejected || []), hash])];
         data.incomplete ||= [];
         if (!data.incomplete.some(item => item.variant === candidate)) data.incomplete.push({ variant: candidate, hash });
+        changed = true;
+      }
+      if (changed) {
+        try { await c.saveChat(); } catch (e) { if (this.valid(t)) this.report(e.message, true); return; }
+        if (!this.valid(t)) return;
       }
       if (!g) this.schedule();
     });
@@ -196,17 +326,22 @@ export class ChatMemory {
   selected(index) { return this.acceptSelection(index, false); }
   acceptSelection(index, edit) {
     if (!this.enabled()) return;
-    const message = this.context().chat[index];
+    const c = this.context(), message = c.chat[index];
     if (!message || !usable(message)) { this.schedule(); return; }
     message[FIELD] ||= { id: crypto.randomUUID() };
     const t = this.ticket(), body = bodyOf(message), candidate = variant(message), data = message[FIELD];
     const interrupted = data.interrupted, rejected = [...(data.rejected || [])];
     return this.enqueue(async () => {
-      const hash = await bodyHash(body);
+      const hash = await cachedBodyHash(message, body);
       if (!this.valid(t) || message.mes !== body.content || variant(message) !== candidate) return;
       // A selected stopped swipe remains rejected unless the author explicitly edits it.
       if (edit || (interrupted !== candidate && !rejected.includes(hash) && !incomplete(data, candidate, hash))) {
+        const needsSave = data.interrupted !== undefined || data.rejected?.includes(hash) || data.incomplete?.some(item => item.variant === candidate || item.hash === hash) || data.completedHash !== hash;
         acceptBody(data, candidate, hash); this.generation?.accepted.set(data.id, hash);
+        if (needsSave) {
+          try { await c.saveChat(); } catch (e) { if (this.valid(t)) this.report(e.message, true); return; }
+          if (!this.valid(t)) return;
+        }
       }
       this.schedule();
     });
@@ -226,7 +361,7 @@ export class ChatMemory {
     if (data.incomplete.some(item => item.variant === candidate)) return;
     const marker = { variant: candidate, hash: null }; data.incomplete.push(marker);
     this.enqueue(async () => {
-      const hash = await bodyHash(body); if (!this.valid(t)) return;
+      const hash = await cachedBodyHash(message, body); if (!this.valid(t)) return;
       if (before?.hash === hash || g.accepted.get(data.id) === hash || data.completedHash === hash) {
         data.incomplete = data.incomplete.filter(item => item !== marker);
       } else {
@@ -236,8 +371,9 @@ export class ChatMemory {
       await c.saveChat();
     }).catch(e => { if (this.valid(t)) this.report(e.message, true); });
   }
-  stopped() { if (this.generation) this.generation.stopped = true; this.latchUnfinished(); this.ended(); }
+  stopped() { clearTimeout(this.startWatchdog); if (this.generation) this.generation.stopped = true; this.latchUnfinished(); this.ended(); }
   ended() {
+    clearTimeout(this.startWatchdog);
     if (!this.generation) return;
     const stream = this.context().streamingProcessor;
     if (stream?.isStopped || stream?.abortController?.signal.aborted) this.latchUnfinished();
@@ -255,14 +391,16 @@ export class ChatMemory {
   }
   async intercept(_chat, contextSize, abort, type) {
     this.clear(); if (!this.enabled() || !supported(type)) return;
-    clearTimeout(this.timer);
+    clearTimeout(this.timer); clearTimeout(this.startWatchdog);
     const t = this.ticket();
+    if (this.generation?.key === t.key) this.generation.intercepted = true;
     try {
       const snapshot = await this.enqueue(() => this.synchronize(t)); this.check(t);
       if (this.generation?.key === t.key) this.generation.baseline = new Map(snapshot.messages.map(message => [message.id, message]));
-      // A durable baseline prevents recovery from treating a crashed partial reply as completed.
+      // A durable assistant baseline prevents recovery from treating a crashed partial reply as completed.
       const settings = this.settings();
-      settings.pending = { id: crypto.randomUUID(), entries: snapshot.entries };
+      const assistantEntries = snapshot.messages.filter(m => m.role === 'assistant').map(({ id, hash }) => ({ id, hash }));
+      settings.pending = { id: crypto.randomUUID(), entries: assistantEntries };
       const checkpoint = structuredClone({ id: settings.id, binding: settings.binding, pending: settings.pending });
       const c = this.context();
       await c.saveMetadata(); this.check(t);
@@ -270,20 +408,34 @@ export class ChatMemory {
       this.check(t);
       const last = snapshot.messages.at(-1);
       const exclude = ['swipe', 'continue'].includes(type) && last?.role === 'assistant' ? [last.id] : [];
-      const query = buildRecallQuery(snapshot.messages);
+      const queryMessages = type === 'swipe' && exclude.length ? snapshot.messages.filter(m => !exclude.includes(m.id)) : snapshot.messages;
+      const query = buildRecallQuery(queryMessages);
       const result = await this.request(`/chats/${t.id}/context`, { expectedEpoch: snapshot.epoch, query, exclude });
-      this.check(t); if (snapshot.fingerprint !== this.fingerprint()) throw stale();
+      this.check(t); if (!this.sameFingerprint(snapshot.fingerprint)) throw stale();
       // Memory is auxiliary: leave most of the context to cards, books and ST's chat.
       const budget = Math.max(0, Math.min(3000, Math.floor(contextSize * 0.2)));
       if (!Number.isFinite(budget)) throw new Error('无法读取 ST 上下文预算');
       let text = result.contextText, trimmed = false;
-      while (text) {
-        const tokens = await this.context().getTokenCountAsync(text);
-        if (!Number.isFinite(tokens)) throw new Error('无法计算记忆的上下文占用');
-        if (tokens <= budget) break;
-        const end = text.lastIndexOf('\n'); text = end > 0 ? text.slice(0, end) : ''; trimmed = true;
+      if (text) {
+        const countTokens = async value => {
+          const tokens = await this.context().getTokenCountAsync(value);
+          if (!Number.isFinite(tokens)) throw new Error('无法计算记忆的上下文占用');
+          return tokens;
+        };
+        if (await countTokens(text) > budget) {
+          trimmed = true;
+          const lines = text.split('\n');
+          const minLines = lines[0] === '【聊天历史辅助记忆】' ? 3 : 1;
+          let low = 0, high = lines.length - 1;
+          while (low < high) {
+            const mid = Math.ceil((low + high) / 2);
+            if (await countTokens(lines.slice(0, mid).join('\n')) <= budget) low = mid;
+            else high = mid - 1;
+          }
+          text = low >= minLines ? lines.slice(0, low).join('\n') : '';
+        }
       }
-      this.check(t); if (snapshot.fingerprint !== this.fingerprint()) throw stale();
+      this.check(t); if (!this.sameFingerprint(snapshot.fingerprint)) throw stale();
       if (trimmed) result.warnings.push('部分历史记忆因上下文预算未注入');
       this.setPrompt(text); this.preview({ ...result, contextText: text });
       this.report(result.warnings.join('\n') || `已召回 ${result.sources.length} 条历史记忆，交由 ST 生成`);
@@ -294,9 +446,11 @@ export class ChatMemory {
     if (this.generation) throw new Error('请等待本次生成完成');
     const t = this.ticket();
     return this.enqueue(async () => {
-      await this.synchronize(t);
+      const snap = await this.synchronize(t);
       if (retry) { await this.request(`/chats/${t.id}/retry`, {}); this.check(t); }
       const state = await this.request(`/chats/${t.id}`); this.check(t);
+      if (state.epoch !== this.remote.epoch && !sameEntries(state.entries, snap.entries)) throw new Error('聊天记忆版本已变更，请重新载入聊天后同步');
+      this.remote = { id: t.id, epoch: state.epoch, entries: state.entries };
       const labels = { queued: '排队', processing: '处理中', retry: '重试中', paused: '已暂停', failed: '失败', synced: '完成' };
       this.report(`${state.entries.length} 条当前消息；历史索引任务：${state.jobs.map(j => `${labels[j.status] || j.status} ${j.count}`).join('，') || '暂无'}。中止回复可编辑后入库。`);
     });
