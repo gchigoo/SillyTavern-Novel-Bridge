@@ -6,6 +6,8 @@ const supported = type => ['normal', 'continue', 'regenerate', 'swipe'].includes
 export const bodyOf = message => ({ role: message.is_user ? 'user' : 'assistant', name: String(message.name ?? ''), content: String(message.mes ?? '') });
 export const bodyHash = body => draftHash(JSON.stringify([body.role, body.name, body.content]));
 const hashCache = new WeakMap();
+const stoppedWhileDisabled = new WeakMap();
+const disabledStreamBaseline = new WeakMap();
 const getCachedHash = (message, body) => {
   const cached = hashCache.get(message);
   return cached && cached.role === body.role && cached.name === body.name && cached.content === body.content ? cached.hash : null;
@@ -33,7 +35,7 @@ const acceptBody = (data, candidate, hash) => {
 
 // Read only the first object (chat metadata header) from ST's JSON array response
 // so long fiction chats do not download and JSON-parse megabytes on every turn.
-async function readFirstJsonArrayElement(response, maxBytes = 2 * 1024 * 1024) {
+async function readFirstJsonArrayElement(response, maxBytes = 16 * 1024 * 1024) {
   if (!response.body?.getReader) {
     const data = await response.json();
     return data?.[0];
@@ -108,7 +110,7 @@ export async function verifyChatCheckpoint(c, expected, request = fetch) {
 export class ChatMemory {
   constructor({ context, request, setPrompt, report = () => {}, preview = () => {}, changed = () => {}, verifyCheckpoint = verifyChatCheckpoint }) {
     Object.assign(this, { context, request, setPrompt, report, preview, changed, verifyCheckpoint });
-    this.version = 0; this.tail = Promise.resolve(); this.remote = null; this.generation = null;
+    this.version = 0; this.mutationSeq = 0; this.tail = Promise.resolve(); this.remote = null; this.generation = null; this.lastAccepted = null;
   }
   key() {
     const c = this.context();
@@ -137,48 +139,82 @@ export class ChatMemory {
   }
   clear() { this.setPrompt(''); }
   async toggle(enabled) {
+    this.mutationSeq++;
     if (enabled && (!this.key() || !this.context().chatMetadata)) { this.changed(false); throw new Error('请先打开一个聊天'); }
     if (!this.key() || !this.context().chatMetadata) {
       this.version++; this.clear(); clearTimeout(this.timer); clearTimeout(this.finishTimer); clearTimeout(this.startWatchdog);
       this.generation = null; this.changed(false); return;
     }
+    const c = this.context(), stream = c.streamingProcessor;
+    if (!enabled && this.generation) {
+      if (this.generation.stopped || stream?.isStopped || stream?.abortController?.signal.aborted) this.latchUnfinished();
+      else {
+        const live = c.chat?.[stream?.messageId ?? c.chat.length - 1];
+        if (live && this.generation.baseline) disabledStreamBaseline.set(live, this.generation.baseline.get(live[FIELD]?.id) || null);
+      }
+    }
     this.settings().enabled = enabled; this.version++; this.clear(); clearTimeout(this.startWatchdog);
+    if (!enabled && this.settings().pending) delete this.settings().pending;
     this.context().saveMetadataDebounced(); this.changed(enabled);
     if (enabled) await this.chatChanged();
-    else { clearTimeout(this.timer); clearTimeout(this.finishTimer); this.generation = null; this.report('当前聊天已关闭自动记忆'); }
+    else { clearTimeout(this.timer); clearTimeout(this.finishTimer); this.generation = null; this.preview(null); this.report('当前聊天已关闭自动记忆'); }
   }
   async snapshot(t) {
     this.check(t);
     const c = this.context(), messages = [], seen = new Set(); let dirty = false;
-    // Capture immutable string references before awaits; avoids copying megabytes of text.
-    const fingerprint = this.captureFingerprint();
-    for (const source of c.chat) {
+    const stream = c.streamingProcessor;
+    const activeStreamIndex = stream && !stream.isFinished && !stream.isStopped && !stream.abortController?.signal.aborted ? (stream.messageId ?? -1) : -1;
+    for (let i = 0; i < c.chat.length; i++) {
+      if (i === activeStreamIndex) continue;
+      const source = c.chat[i];
       if (!usable(source)) continue;
       if (!uuid.test(source[FIELD]?.id) || seen.has(source[FIELD].id)) {
-        source[FIELD] = { id: crypto.randomUUID() }; dirty = true;
+        const prior = source[FIELD] && typeof source[FIELD] === 'object' ? source[FIELD] : {};
+        source[FIELD] = { ...prior, id: crypto.randomUUID() }; dirty = true;
+      }
+      const passiveStop = !source.is_user ? stoppedWhileDisabled.get(source) : null;
+      if (passiveStop) {
+        if (passiveStop.variant === variant(source) && passiveStop.content === String(source.mes ?? '')) {
+          source[FIELD].interrupted = passiveStop.variant; dirty = true;
+        }
+        stoppedWhileDisabled.delete(source);
       }
       seen.add(source[FIELD].id);
+    }
+    // Capture immutable string references before awaits; avoids copying megabytes of text.
+    const mutationSeq = this.mutationSeq;
+    const fingerprint = this.captureFingerprint();
+    for (let i = 0; i < c.chat.length; i++) {
+      if (i === activeStreamIndex) continue;
+      const source = c.chat[i];
+      if (!usable(source)) continue;
       const body = bodyOf(source);
       if (body.content.length > 250000 || body.name.length > 200) throw new Error('单条消息超出记忆容量，请缩短消息后同步');
-      messages.push({ id: source[FIELD].id, ...body, source });
+      messages.push({ id: source[FIELD].id, ...body, source, index: i });
     }
     if (messages.length > 10000) throw new Error('单个聊天最多同步 10000 条消息，请创建后续聊天');
     const result = [];
     for (const message of messages) {
       const hash = getCachedHash(message.source, message) ?? await cachedBodyHash(message.source, message);
-      if (message.source[FIELD].interrupted !== variant(message.source) && !message.source[FIELD].rejected?.includes(hash) && !incomplete(message.source[FIELD], variant(message.source), hash)) {
-        const { source: _source, ...body } = message; result.push({ ...body, hash });
+      const stoppedStream = !message.source.is_user && stream && !stream.isFinished && message.index === (stream.messageId ?? -1) && (stream.isStopped || stream.abortController?.signal.aborted) && message.source[FIELD].completedHash !== hash && !sameBody(disabledStreamBaseline.get(message.source), message);
+      if (!stoppedStream && message.source[FIELD].interrupted !== variant(message.source) && !message.source[FIELD].rejected?.includes(hash) && !incomplete(message.source[FIELD], variant(message.source), hash)) {
+        const { source: _source, index: _index, ...body } = message; result.push({ ...body, hash });
       }
     }
     this.check(t);
     if (!this.sameFingerprint(fingerprint)) throw stale();
-    if (dirty) { await c.saveChat(); this.check(t); }
-    return { messages: result, entries: result.map(({ id, hash }) => ({ id, hash })), fingerprint };
+    if (dirty) {
+      await c.saveChat();
+      this.check(t);
+      if (!this.sameFingerprint(fingerprint)) throw stale();
+    }
+    return { messages: result, entries: result.map(({ id, hash }) => ({ id, hash })), fingerprint, mutationSeq };
   }
   captureFingerprint() {
     return this.context().chat.map(m => {
       const data = m[FIELD];
       return {
+        id: data?.id || '',
         is_user: !!m.is_user, is_system: !!m.is_system, tool: !!m.extra?.tool_invocations,
         name: m.name, mes: m.mes, variant: variant(m),
         interrupted: data?.interrupted,
@@ -193,6 +229,7 @@ export class ChatMemory {
     for (let i = 0; i < chat.length; i++) {
       const m = chat[i], prev = snapshot[i], data = m[FIELD];
       if (
+        (data?.id || '') !== prev.id ||
         !!m.is_user !== prev.is_user || !!m.is_system !== prev.is_system || !!m.extra?.tool_invocations !== prev.tool ||
         m.name !== prev.name || m.mes !== prev.mes || variant(m) !== prev.variant ||
         data?.interrupted !== prev.interrupted ||
@@ -202,7 +239,6 @@ export class ChatMemory {
     }
     return true;
   }
-  fingerprint() { return JSON.stringify(this.context().chat.map(m => [!!m.is_user, !!m.is_system, !!m.extra?.tool_invocations, m.name, m.mes, variant(m), m[FIELD]?.rejected, m[FIELD]?.interrupted, m[FIELD]?.incomplete])); }
   async connect(t) {
     if (this.remote?.id === t.id) return;
     const opened = await this.request('/chats', { id: t.id, binding: await draftHash(t.key) }); this.check(t);
@@ -216,9 +252,14 @@ export class ChatMemory {
     await this.connect(t); this.check(t);
     if (!this.sameFingerprint(snap.fingerprint)) throw stale();
     if (sameEntries(this.remote.entries, snap.entries)) {
+      this.settings().syncedEpoch = this.remote.epoch;
+      delete this.settings().pendingSyncEpoch;
+      this.context().saveMetadataDebounced();
       this.report(`已同步 ${snap.entries.length} 条当前消息`);
       return { ...snap, epoch: this.remote.epoch };
     }
+    const knownEpoch = Math.max(this.settings().syncedEpoch ?? 0, this.settings().pendingSyncEpoch ?? 0);
+    if (this.remote.epoch > knownEpoch) throw new Error('聊天记忆版本已变更，请重新载入聊天后同步');
     const known = new Map(this.remote.entries.map(e => [e.id, e.hash]));
     const missing = snap.messages.filter(m => known.get(m.id) !== m.hash);
     const chunks = [];
@@ -236,7 +277,7 @@ export class ChatMemory {
         while (true) {
           const current = cursor++;
           if (current >= chunks.length) break;
-          this.check(t); if (!this.sameFingerprint(snap.fingerprint)) throw stale();
+          this.check(t); if (this.mutationSeq !== snap.mutationSeq) throw stale();
           await this.request(`/chats/${t.id}/stage`, { messages: chunks[current] });
           this.check(t);
         }
@@ -244,16 +285,34 @@ export class ChatMemory {
     }
     this.check(t);
     if (!this.sameFingerprint(snap.fingerprint)) throw stale();
-    const result = await this.request(`/chats/${t.id}/sync`, { expectedEpoch: this.remote.epoch, entries: snap.entries });
+    this.settings().pendingSyncEpoch = this.remote.epoch + 1;
+    this.context().saveMetadataDebounced();
+    let result;
+    try {
+      result = await this.request(`/chats/${t.id}/sync`, { expectedEpoch: this.remote.epoch, entries: snap.entries });
+    } catch (error) {
+      if (error?.code && this.valid(t)) {
+        delete this.settings().pendingSyncEpoch;
+        this.context().saveMetadataDebounced();
+      }
+      throw error;
+    }
     this.check(t);
     this.remote = { id: t.id, epoch: result.epoch, entries: snap.entries };
+    this.settings().syncedEpoch = result.epoch;
+    delete this.settings().pendingSyncEpoch;
+    this.context().saveMetadataDebounced();
     if (!this.sameFingerprint(snap.fingerprint)) throw stale();
     this.report(`已保存 ${snap.entries.length} 条当前消息，记忆索引在后台更新`);
     return { ...snap, epoch: result.epoch };
   }
   schedule() {
-    this.clear(); clearTimeout(this.timer);
-    if (!this.enabled() || this.generation) return;
+    this.mutationSeq++;
+    clearTimeout(this.timer);
+    if (this.generation) this.generation.prompt = '';
+    if (!this.enabled()) return;
+    this.clear();
+    if (this.generation) return;
     const t = this.ticket();
     this.timer = setTimeout(() => this.enqueue(() => this.synchronize(t)).catch(e => { if (this.valid(t)) this.report(e.message, true); }), 350);
   }
@@ -272,8 +331,8 @@ export class ChatMemory {
     await c.saveChat(); this.check(t);
   }
   async chatChanged() {
-    this.version++; this.clear(); clearTimeout(this.timer); clearTimeout(this.finishTimer); clearTimeout(this.startWatchdog);
-    this.remote = null; this.generation = null;
+    this.version++; this.mutationSeq++; this.clear(); this.preview(null); clearTimeout(this.timer); clearTimeout(this.finishTimer); clearTimeout(this.startWatchdog);
+    this.remote = null; this.generation = null; this.lastAccepted = null;
     this.changed(this.enabled());
     if (!this.enabled()) { this.report('启用后，发送与生成仍使用 ST 当前角色卡、世界书和模型'); return; }
     const t = this.ticket();
@@ -286,10 +345,17 @@ export class ChatMemory {
     } catch (e) { if (this.valid(t)) this.report(e.message, true); }
   }
   start(type, _options, dryRun) {
-    if (dryRun || !supported(type) || !this.enabled()) return;
+    if (dryRun || !this.enabled()) return;
+    if (!supported(type)) {
+      if (this.generation && this.generation.key === this.key()) {
+        this.generation.nested = (this.generation.nested || 0) + 1;
+        this.clear();
+      }
+      return;
+    }
     this.clear(); clearTimeout(this.timer); clearTimeout(this.finishTimer); clearTimeout(this.startWatchdog);
     // Preserve received results through automatic continuation/tool recursion.
-    const g = this.generation = { key: this.key(), stopped: false, intercepted: false, accepted: this.generation?.accepted || new Map() };
+    const g = this.generation = { id: crypto.randomUUID(), key: this.key(), stopped: false, intercepted: false, nested: 0, prompt: '', promptFingerprint: null, accepted: this.generation?.accepted || new Map() };
     // Release stale generation lock if an earlier extension's interceptor aborts before ours runs.
     this.startWatchdog = setTimeout(() => {
       if (this.generation === g && !g.intercepted && !this.context().streamingProcessor) this.generation = null;
@@ -297,6 +363,7 @@ export class ChatMemory {
     this.startWatchdog.unref?.();
   }
   received(index) {
+    this.mutationSeq++;
     const g = this.generation, c = this.context(), message = c.chat[index];
     if (!this.enabled() || !message || !usable(message) || message.is_user || (g && g.key !== this.key())) return;
     const stream = c.streamingProcessor?.messageId === index ? c.streamingProcessor : null;
@@ -322,9 +389,14 @@ export class ChatMemory {
       if (!g) this.schedule();
     });
   }
-  edited(index) { return this.acceptSelection(index, true); }
+  edited(index) {
+    const m = this.context().chat?.[index];
+    if (m) stoppedWhileDisabled.delete(m);
+    return this.acceptSelection(index, true);
+  }
   selected(index) { return this.acceptSelection(index, false); }
   acceptSelection(index, edit) {
+    this.mutationSeq++;
     if (!this.enabled()) return;
     const c = this.context(), message = c.chat[index];
     if (!message || !usable(message)) { this.schedule(); return; }
@@ -347,6 +419,7 @@ export class ChatMemory {
     });
   }
   latchUnfinished() {
+    this.mutationSeq++;
     const g = this.generation, c = this.context();
     if (!g?.baseline || g.key !== this.key() || !this.enabled()) return;
     const index = c.streamingProcessor?.messageId ?? c.chat.length - 1, message = c.chat[index];
@@ -360,8 +433,9 @@ export class ChatMemory {
     data.incomplete ||= [];
     if (data.incomplete.some(item => item.variant === candidate)) return;
     const marker = { variant: candidate, hash: null }; data.incomplete.push(marker);
+    const sameVault = () => t.key === this.key() && this.context().chatMetadata?.[FIELD]?.id === t.id;
     this.enqueue(async () => {
-      const hash = await cachedBodyHash(message, body); if (!this.valid(t)) return;
+      const hash = await cachedBodyHash(message, body); if (!sameVault()) return;
       if (before?.hash === hash || g.accepted.get(data.id) === hash || data.completedHash === hash) {
         data.incomplete = data.incomplete.filter(item => item !== marker);
       } else {
@@ -369,10 +443,34 @@ export class ChatMemory {
         data.rejected = [...new Set([...(data.rejected || []), hash])];
       }
       await c.saveChat();
-    }).catch(e => { if (this.valid(t)) this.report(e.message, true); });
+    }).catch(e => { if (sameVault()) this.report(e.message, true); });
   }
-  stopped() { clearTimeout(this.startWatchdog); if (this.generation) this.generation.stopped = true; this.latchUnfinished(); this.ended(); }
+  stopped() {
+    clearTimeout(this.startWatchdog);
+    if (!this.enabled()) {
+      const c = this.context(), index = c.streamingProcessor?.messageId ?? c.chat.length - 1, message = c.chat?.[index];
+      if (message && !message.is_user && usable(message) && !sameBody(disabledStreamBaseline.get(message), bodyOf(message))) {
+        stoppedWhileDisabled.set(message, { variant: variant(message), content: String(message.mes ?? '') });
+      }
+      return;
+    }
+    if (this.generation) { this.generation.stopped = true; this.generation.nested = 0; this.generation.prompt = ''; }
+    this.latchUnfinished();
+    this.ended();
+  }
   ended() {
+    if (this.generation?.nested > 0) {
+      this.generation.nested--;
+      if (
+        this.generation.nested === 0 && !this.generation.stopped && this.generation.intercepted &&
+        this.generation.prompt && this.generation.promptFingerprint &&
+        this.sameFingerprint(this.generation.promptFingerprint) &&
+        this.generation.key === this.key() && this.enabled()
+      ) {
+        this.setPrompt(this.generation.prompt);
+      }
+      return;
+    }
     clearTimeout(this.startWatchdog);
     if (!this.generation) return;
     const stream = this.context().streamingProcessor;
@@ -380,38 +478,57 @@ export class ChatMemory {
     if (stream?.isFinished && !stream.isStopped && !stream.abortController?.signal.aborted) this.received(stream.messageId);
     clearTimeout(this.finishTimer);
     const g = this.generation, t = this.ticket();
+    this.lastAccepted = g.accepted;
     // ST may emit ENDED just before MESSAGE_RECEIVED during stream finalization.
     this.finishTimer = setTimeout(() => this.enqueue(async () => {
       if (!this.valid(t) || this.generation !== g) return;
       if (this.settings().pending) await this.rejectUnfinished(this.settings().pending, g.accepted);
+      this.lastAccepted = null;
       if (this.generation !== g) return;
       this.generation = null;
       await this.synchronize(t);
-    }).catch(e => { if (this.valid(t)) { this.generation = null; this.report(e.message, true); } }), 150);
+    }).catch(e => { if (this.valid(t)) { if (this.generation === g) this.generation = null; if (!this.generation || this.generation === g) this.report(e.message, true); } }), 150);
   }
   async intercept(_chat, contextSize, abort, type) {
-    this.clear(); if (!this.enabled() || !supported(type)) return;
+    if (!supported(type)) {
+      if (!this.generation?.intercepted || this.generation.nested > 0 || this.generation.key !== this.key()) this.clear();
+      return;
+    }
+    this.clear(); if (!this.enabled()) return;
     clearTimeout(this.timer); clearTimeout(this.startWatchdog);
     const t = this.ticket();
-    if (this.generation?.key === t.key) this.generation.intercepted = true;
+    const gen = this.generation?.key === t.key ? this.generation : null;
+    let pendingId = null;
+    const checkGen = () => { this.check(t); if (gen && this.generation !== gen) throw stale(); };
+    if (gen) { gen.intercepted = true; gen.prompt = ''; gen.promptFingerprint = null; }
     try {
-      const snapshot = await this.enqueue(() => this.synchronize(t)); this.check(t);
-      if (this.generation?.key === t.key) this.generation.baseline = new Map(snapshot.messages.map(message => [message.id, message]));
+      const snapshot = await this.enqueue(async () => {
+        checkGen();
+        if (this.settings().pending) {
+          await this.rejectUnfinished(this.settings().pending, gen?.accepted || this.lastAccepted || new Map());
+          this.lastAccepted = null;
+          checkGen();
+        }
+        return this.synchronize(t);
+      });
+      checkGen();
+      if (gen) gen.baseline = new Map(snapshot.messages.map(message => [message.id, message]));
       // A durable assistant baseline prevents recovery from treating a crashed partial reply as completed.
       const settings = this.settings();
       const assistantEntries = snapshot.messages.filter(m => m.role === 'assistant').map(({ id, hash }) => ({ id, hash }));
-      settings.pending = { id: crypto.randomUUID(), entries: assistantEntries };
+      pendingId = crypto.randomUUID();
+      settings.pending = { id: pendingId, entries: assistantEntries };
       const checkpoint = structuredClone({ id: settings.id, binding: settings.binding, pending: settings.pending });
       const c = this.context();
-      await c.saveMetadata(); this.check(t);
+      await c.saveMetadata(); checkGen();
       if (!await this.verifyCheckpoint(c, checkpoint)) throw new Error('ST 尚未确认保存聊天，已暂停生成；请等待聊天保存完成后重试');
-      this.check(t);
+      checkGen();
       const last = snapshot.messages.at(-1);
       const exclude = ['swipe', 'continue'].includes(type) && last?.role === 'assistant' ? [last.id] : [];
       const queryMessages = type === 'swipe' && exclude.length ? snapshot.messages.filter(m => !exclude.includes(m.id)) : snapshot.messages;
       const query = buildRecallQuery(queryMessages);
       const result = await this.request(`/chats/${t.id}/context`, { expectedEpoch: snapshot.epoch, query, exclude });
-      this.check(t); if (!this.sameFingerprint(snapshot.fingerprint)) throw stale();
+      checkGen(); if (!this.sameFingerprint(snapshot.fingerprint)) throw stale();
       // Memory is auxiliary: leave most of the context to cards, books and ST's chat.
       const budget = Math.max(0, Math.min(3000, Math.floor(contextSize * 0.2)));
       if (!Number.isFinite(budget)) throw new Error('无法读取 ST 上下文预算');
@@ -435,11 +552,26 @@ export class ChatMemory {
           text = low >= minLines ? lines.slice(0, low).join('\n') : '';
         }
       }
-      this.check(t); if (!this.sameFingerprint(snapshot.fingerprint)) throw stale();
+      checkGen(); if (!this.sameFingerprint(snapshot.fingerprint)) throw stale();
       if (trimmed) result.warnings.push('部分历史记忆因上下文预算未注入');
-      this.setPrompt(text); this.preview({ ...result, contextText: text });
+      if (gen) { gen.prompt = text; gen.promptFingerprint = snapshot.fingerprint; }
+      if (!gen || gen.nested === 0) this.setPrompt(text);
+      this.preview({ ...result, contextText: text });
       this.report(result.warnings.join('\n') || `已召回 ${result.sources.length} 条历史记忆，交由 ST 生成`);
-    } catch (e) { abort(true); if (this.valid(t)) { this.clear(); this.generation = null; delete this.settings().pending; this.context().saveMetadataDebounced(); this.report(e.message, true); } }
+    } catch (e) {
+      abort(true);
+      if (this.valid(t)) {
+        if (!gen || this.generation === gen) {
+          this.clear();
+          if (this.generation === gen) this.generation = null;
+        }
+        if (pendingId && this.settings().pending?.id === pendingId) {
+          delete this.settings().pending;
+          this.context().saveMetadataDebounced();
+        }
+        if (!gen || this.generation === gen || !this.generation) this.report(e.message, true);
+      }
+    }
   }
   async refresh(retry = false) {
     if (!this.enabled()) throw new Error('请先启用当前聊天自动记忆');
@@ -451,6 +583,7 @@ export class ChatMemory {
       const state = await this.request(`/chats/${t.id}`); this.check(t);
       if (state.epoch !== this.remote.epoch && !sameEntries(state.entries, snap.entries)) throw new Error('聊天记忆版本已变更，请重新载入聊天后同步');
       this.remote = { id: t.id, epoch: state.epoch, entries: state.entries };
+      this.settings().syncedEpoch = state.epoch; this.context().saveMetadataDebounced();
       const labels = { queued: '排队', processing: '处理中', retry: '重试中', paused: '已暂停', failed: '失败', synced: '完成' };
       this.report(`${state.entries.length} 条当前消息；历史索引任务：${state.jobs.map(j => `${labels[j.status] || j.status} ${j.count}`).join('，') || '暂无'}。中止回复可编辑后入库。`);
     });

@@ -33,16 +33,89 @@ export async function draftHash(content) {
   return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content)))].map(n => n.toString(16).padStart(2, '0')).join('');
 }
 
-// A recall query is a search cue, not a second copy of the chapter. Keep the
-// author's latest request first, then the latest scene; never alter stored text.
-export function buildRecallQuery(messages) {
-  const latestUser = messages.findLast(m => m.role === 'user');
-  const latestScene = messages.findLast(m => m.role === 'assistant');
-  const clip = (text, head, tail) => {
-    const points = Array.from(String(text || '').replace(/\s+/g, ' ').trim());
-    return points.length <= head + tail ? points.join('') : points.slice(0, head).join('') + ' … ' + points.slice(-tail).join('');
+export function stripReasoningBlocks(text) {
+  const s = String(text || '');
+  const tagRe = /<(\/?)(suot|think|thinking)\b([^>]*)>/gi;
+  const stack = [];
+  let out = '', last = 0, match;
+  while ((match = tagRe.exec(s))) {
+    const close = match[1] === '/', name = match[2].toLowerCase(), attrs = match[3];
+    if (close) {
+      if (/\S/.test(attrs)) continue;
+      const idx = stack.lastIndexOf(name);
+      if (idx === -1) continue;
+      stack.length = idx;
+      if (!stack.length) last = tagRe.lastIndex;
+    } else {
+      if ((attrs && !/^\s/.test(attrs)) || attrs.trimEnd().endsWith('/')) continue;
+      if (!stack.length) out += s.slice(last, match.index);
+      stack.push(name);
+    }
+  }
+  if (!stack.length) out += s.slice(last);
+  return out.trim();
+}
+
+function estimateQueryTokens(points) {
+  let tokens = 0;
+  for (const ch of points) tokens += ch.codePointAt(0) > 127 ? 1.55 : 0.28;
+  return Math.ceil(tokens);
+}
+
+function clipByTokenBudget(text, budget, headRatio = 0.58) {
+  const points = Array.from(String(text || '').replace(/\s+/g, ' ').trim());
+  if (!points.length || estimateQueryTokens(points) <= budget) return points.join('');
+  const take = (fromEnd, target) => {
+    let used = 0, count = 0;
+    while (count < points.length) {
+      const ch = points[fromEnd ? points.length - 1 - count : count];
+      const cost = ch.codePointAt(0) > 127 ? 1.55 : 0.28;
+      if (used + cost > target) break;
+      used += cost; count++;
+    }
+    return fromEnd ? points.slice(points.length - count).join('') : points.slice(0, count).join('');
   };
-  const scene = String(latestScene?.content || '').replace(/<(SUOT|think|thinking)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '').trim();
-  return [latestUser && `当前续写要求：${clip(latestUser.content, 350, 250)}`,
-    scene && `最近正文线索：${clip(scene, 180, 450)}`].filter(Boolean).join('\n') || '当前聊天的人物、地点、事件与未解决的伏笔';
+  const headBudget = Math.max(16, Math.floor((budget - 4) * headRatio));
+  const tailBudget = Math.max(16, budget - 4 - headBudget);
+  const head = take(false, headBudget);
+  const tail = take(true, tailBudget);
+  return Array.from(head).length + Array.from(tail).length >= points.length ? points.join('') : `${head} … ${tail}`;
+}
+
+// A recall query is a search cue, not a second copy of the chapter. Keep the
+// author's latest request first, then the latest scene; fit both cues' head and
+// tail within Hindsight's 480-token cl100k budget without altering stored text.
+export function buildRecallQuery(messages) {
+  let userText = '';
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'user') {
+      const cleaned = stripReasoningBlocks(messages[i].content).replace(/\s+/g, ' ').trim();
+      if (cleaned) { userText = cleaned; break; }
+    }
+  }
+  let scene = '';
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'assistant') {
+      const cleaned = stripReasoningBlocks(messages[i].content);
+      if (cleaned) { scene = cleaned; break; }
+    }
+  }
+  const totalBudget = 430;
+  let userBudget = totalBudget, sceneBudget = totalBudget;
+  if (userText && scene) {
+    const userTokens = estimateQueryTokens(Array.from(userText));
+    const sceneTokens = estimateQueryTokens(Array.from(scene.replace(/\s+/g, ' ').trim()));
+    if (userTokens <= 240) {
+      userBudget = userTokens;
+      sceneBudget = Math.max(150, totalBudget - userTokens);
+    } else if (sceneTokens <= 190) {
+      sceneBudget = sceneTokens;
+      userBudget = Math.max(240, totalBudget - sceneTokens);
+    } else {
+      userBudget = 240;
+      sceneBudget = 190;
+    }
+  }
+  return [userText && `当前续写要求：${clipByTokenBudget(userText, userBudget, 0.58)}`,
+    scene && `最近正文线索：${clipByTokenBudget(scene, sceneBudget, 0.32)}`].filter(Boolean).join('\n') || '当前聊天的人物、地点、事件与未解决的伏笔';
 }

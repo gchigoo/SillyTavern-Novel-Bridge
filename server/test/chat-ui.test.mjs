@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ChatMemory, bodyHash, bodyOf, verifyChatCheckpoint } from '../../chat-memory.js';
-import { buildRecallQuery } from '../../helpers.mjs';
+import { buildRecallQuery, stripReasoningBlocks } from '../../helpers.mjs';
 
 function fixture() {
   const events = new Map(), calls = [], states = new Map();
@@ -497,4 +497,286 @@ test('unchanged syncs skip redundant /sync, connect uses combined open response,
     assert.ok(digestsAfterFirst >= 45);
     assert.equal(f.calls.filter(c => c.path.endsWith('/sync')).length, syncsBefore + 1);
   } finally { crypto.subtle.digest = origDigest; f.dispose(); }
+});
+
+test('nested quiet generation before or after intercept preserves main prompt, pending baseline and stream protection', async () => {
+  for (const timing of ['before', 'after']) {
+    const f = fixture();
+    try {
+      f.c.chat = [f.user('继续前往白塔')];
+      await f.memory.toggle(true);
+      await f.emit('GENERATION_AFTER_COMMANDS', 'normal', {}, false);
+      if (timing === 'before') {
+        await f.emit('GENERATION_AFTER_COMMANDS', 'quiet', {}, false);
+        await f.memory.intercept([], 8000, () => assert.fail('aborted quiet'), 'quiet');
+        assert.equal(f.prompt(), '');
+        f.emit('GENERATION_ENDED');
+        await delay(200);
+        assert.ok(f.memory.generation, 'outer generation must survive early nested quiet');
+      }
+      await f.memory.intercept([], 32000, () => assert.fail('aborted normal'), 'normal');
+      assert.match(f.prompt(), /历史资料/);
+      if (timing === 'after') {
+        await f.emit('GENERATION_AFTER_COMMANDS', 'quiet', {}, false);
+        await f.memory.intercept([], 8000, () => assert.fail('aborted quiet'), 'quiet');
+        assert.equal(f.prompt(), '');
+        f.emit('GENERATION_ENDED');
+        assert.match(f.prompt(), /历史资料/, 'outer prompt must be restored after nested quiet finishes');
+        await delay(200);
+        assert.ok(f.memory.generation, 'outer generation must not close out while main LLM is still generating');
+        assert.ok(f.c.chatMetadata.novelBridgeMemory.pending, 'pending crash baseline must remain intact');
+      }
+      // Verify outer stream stop protection still works after nested quiet completed.
+      f.c.chat.push(f.assistant('主生成中途被停止的半截内容'));
+      f.c.streamingProcessor = { isFinished: false, isStopped: true, messageId: 1, abortController: { signal: { aborted: true } } };
+      f.emit('GENERATION_STOPPED');
+      await f.flush();
+      assert.equal(f.state().entries.length, 1);
+      assert.equal(f.c.chatMetadata.novelBridgeMemory.pending, undefined);
+    } finally { f.dispose(); }
+  }
+});
+
+test('cloned messages with duplicate IDs and rejection markers deduplicate cleanly without throwing stale', async () => {
+  const f = fixture();
+  try {
+    const first = f.assistant('第一段完整剧情');
+    f.c.chat = [f.user('开篇'), first];
+    await f.memory.toggle(true);
+    const rejectedHash = await bodyHash(bodyOf(f.assistant('被中止的克隆半句')));
+    const cloned = {
+      ...f.assistant('被中止的克隆半句'),
+      novelBridgeMemory: { id: first.novelBridgeMemory.id, rejected: [rejectedHash] },
+    };
+    const validClone = {
+      ...f.assistant('第二段新增完整剧情'),
+      novelBridgeMemory: { id: first.novelBridgeMemory.id },
+    };
+    f.c.chat.push(cloned, validClone);
+    await f.memory.refresh();
+    assert.notEqual(cloned.novelBridgeMemory.id, first.novelBridgeMemory.id);
+    assert.notEqual(validClone.novelBridgeMemory.id, first.novelBridgeMemory.id);
+    // Cloned rejected marker was preserved (so rejected text stays excluded), while validClone entered memory.
+    assert.equal(f.state().entries.length, 3);
+  } finally { f.dispose(); }
+});
+
+test('buildRecallQuery keeps user beat-sheet ending and falls back past think-only assistant messages', () => {
+  const userBeatSheet = '请按细纲续写第三章：' + '林岚在白塔底层核对军需旧账并与副将周旋。'.repeat(12) + '【收尾关键】：结尾揭露副将正是失踪多年的兄长。';
+  const prevChapter = '第二章开头：风雪夜入塔。' + '众人商议城防与铜符来历。'.repeat(60) + '第二章结尾：林岚推开暗门。';
+  const query = buildRecallQuery([
+    { role: 'assistant', content: prevChapter },
+    { role: 'assistant', content: '<think>仅包含隐藏推理草稿而无正文</think>' },
+    { role: 'user', content: userBeatSheet },
+  ]);
+  assert.match(query, /请按细纲续写第三章/);
+  assert.match(query, /失踪多年的兄长/);
+  assert.match(query, /风雪夜入塔/);
+  assert.match(query, /林岚推开暗门/);
+  assert.ok(!query.includes('隐藏推理草稿'));
+  assert.equal(stripReasoningBlocks('<think>outer<think>inner</think>leaked</think>prose'), 'prose');
+  const userThinkQuery = buildRecallQuery([
+    { role: 'assistant', content: '上一章正文。' },
+    { role: 'user', content: '<think>用户私有思考<think>嵌套</think>泄露</think>请续写下一场戏' },
+  ]);
+  assert.match(userThinkQuery, /请续写下一场戏/);
+  assert.ok(!userThinkQuery.includes('用户私有思考'));
+  assert.ok(!userThinkQuery.includes('泄露'));
+});
+
+test('multi-device reconnect conflict rejects differing remote epoch before staging', async () => {
+  const f = fixture();
+  try {
+    f.c.chat = [f.user('第一句')];
+    await f.memory.toggle(true);
+    assert.equal(f.c.chatMetadata.novelBridgeMemory.syncedEpoch, 1);
+    // Simulate another device advancing the remote vault while this device stayed at syncedEpoch=1.
+    f.state().epoch = 2;
+    f.state().entries.push({ id: crypto.randomUUID(), hash: 'a'.repeat(64) });
+    const stageCallsBefore = f.calls.filter(c => c.path.endsWith('/stage')).length;
+    await f.memory.chatChanged();
+    assert.match(f.status(), /版本已变更/);
+    assert.equal(f.calls.filter(c => c.path.endsWith('/stage')).length, stageCallsBefore);
+  } finally { f.dispose(); }
+});
+
+test('stale failing intercept from Gen 1 does not clear Gen 2 generation or pending checkpoint', async () => {
+  const f = fixture();
+  let releaseGen1;
+  try {
+    f.c.chat = [f.user('继续')];
+    await f.memory.toggle(true);
+    let contextCalls = 0;
+    const origReq = f.memory.request;
+    f.memory.request = async (p, b) => {
+      if (p.endsWith('/context')) {
+        contextCalls++;
+        if (contextCalls === 1) {
+          await new Promise(r => { releaseGen1 = r; });
+          throw new Error('gen1 network fail');
+        }
+      }
+      return origReq(p, b);
+    };
+    f.memory.start('normal', {}, false);
+    let aborted1 = false;
+    const gen1Promise = f.memory.intercept([], 8000, () => { aborted1 = true; }, 'normal');
+    while (!releaseGen1) await delay(10);
+
+    f.memory.start('normal', {}, false);
+    const gen2 = f.memory.generation;
+    let aborted2 = false;
+    await f.memory.intercept([], 8000, () => { aborted2 = true; }, 'normal');
+    assert.equal(aborted2, false);
+    const gen2PendingId = f.memory.settings().pending?.id;
+    assert.ok(gen2PendingId);
+    assert.match(f.prompt(), /历史资料/);
+
+    releaseGen1();
+    await gen1Promise;
+    assert.equal(aborted1, true);
+    assert.equal(f.memory.generation, gen2, 'Gen 1 failure must not clear Gen 2 generation');
+    assert.equal(f.memory.settings().pending?.id, gen2PendingId, 'Gen 1 failure must not delete Gen 2 pending');
+    assert.match(f.prompt(), /历史资料/, 'Gen 1 failure must not clear Gen 2 prompt');
+  } finally { releaseGen1?.(); f.dispose(); }
+});
+
+test('editing chat during nested quiet prevents restoring stale prompt; mid-stream snapshot and toggle off stay safe', async () => {
+  const f = fixture();
+  try {
+    f.c.chat = [f.user('继续前往白塔')];
+    await f.memory.toggle(true);
+    await f.emit('GENERATION_AFTER_COMMANDS', 'normal', {}, false);
+    await f.memory.intercept([], 32000, () => assert.fail('aborted'), 'normal');
+    assert.match(f.prompt(), /历史资料/);
+
+    await f.emit('GENERATION_AFTER_COMMANDS', 'quiet', {}, false);
+    await f.memory.intercept([], 8000, () => assert.fail('aborted quiet'), 'quiet');
+    assert.equal(f.prompt(), '');
+    f.c.chat[0].mes = '用户在中途修改了提示';
+    f.emit('MESSAGE_UPDATED', 0);
+    f.emit('GENERATION_ENDED');
+    assert.equal(f.prompt(), '', 'stale prompt must not be restored after chat changed during quiet');
+
+    // Toggle off clears pending so replies completed while disabled are accepted on re-enable.
+    await f.memory.toggle(false);
+    assert.equal(f.c.chatMetadata.novelBridgeMemory.pending, undefined);
+    f.c.chat.push(f.assistant('关闭期间完成的完整回复'));
+    await f.memory.toggle(true);
+    assert.equal(f.state().entries.length, 2);
+
+    // Mid-stream toggle(true) skips unfinished streamingProcessor.messageId.
+    await f.memory.toggle(false);
+    f.c.chat.push(f.assistant('正在流式输出的半句'));
+    f.c.streamingProcessor = { isFinished: false, isStopped: false, messageId: 2 };
+    await f.memory.toggle(true);
+    assert.equal(f.state().entries.length, 2, 'unfinished streaming reply must not be snapshotted');
+
+    // Toggling off during an un-stopped live stream must NOT poison that variant when the stream later completes while disabled.
+    f.c.streamingProcessor = null;
+    await f.memory.refresh();
+    assert.equal(f.state().entries.length, 3);
+    f.c.chat.push(f.user('继续下一幕'));
+    await f.memory.refresh();
+    assert.equal(f.state().entries.length, 4);
+    f.memory.start('normal', {}, false);
+    await f.memory.intercept([], 8000, () => assert.fail('aborted'), 'normal');
+    const liveReply = { ...f.assistant('正在流式输出的新回复'), swipe_id: 0, gen_started: '2026-12-15T00:00:00Z' };
+    f.c.chat.push(liveReply);
+    f.c.streamingProcessor = { isFinished: false, isStopped: false, messageId: 4 };
+    await f.memory.toggle(false);
+    assert.equal(liveReply.novelBridgeMemory?.incomplete, undefined, 'live un-stopped stream must not be latched as incomplete on toggle(false)');
+    liveReply.mes = '流式完成后得到的完整回复';
+    f.c.streamingProcessor = { isFinished: true, isStopped: false, messageId: 4 };
+    await f.memory.toggle(true);
+    assert.equal(f.state().entries.length, 5, 'reply completed normally while disabled must be accepted when re-enabled');
+  } finally { f.dispose(); }
+});
+
+test('rapid next generation within 150ms close-out rejects unconfirmed partial reply; close-out failure never clears newer generation', async () => {
+  const f = fixture();
+  try {
+    f.c.chat = [f.user('第一问')];
+    await f.memory.toggle(true);
+    f.memory.start('normal', {}, false);
+    await f.memory.intercept([], 16000, () => assert.fail('aborted gen1'), 'normal');
+    f.c.chat.push(f.assistant('第一轮未确认的半截残稿'));
+    f.c.streamingProcessor = null;
+    f.emit('GENERATION_ENDED');
+    f.c.chat.push(f.user('立即发起第二问'));
+    f.memory.start('normal', {}, false);
+    await f.memory.intercept([], 16000, () => assert.fail('aborted gen2'), 'normal');
+    const stagedTexts = f.calls.filter(c => c.path.endsWith('/stage')).flatMap(c => c.body.messages.map(m => m.content));
+    assert.ok(!stagedTexts.includes('第一轮未确认的半截残稿'), 'partial reply from Gen 1 must never be staged');
+    assert.equal(f.state().entries.length, 2);
+
+    f.c.chat.push(f.assistant('第二轮完整回复'));
+    await f.emit('MESSAGE_RECEIVED', 3);
+    let blockCloseOutSync;
+    const gate = new Promise((_, reject) => { blockCloseOutSync = reject; });
+    f.setHook(async path => { if (path.endsWith('/stage')) await gate; });
+    f.emit('GENERATION_ENDED');
+    await delay(170);
+    f.setHook(null);
+    f.c.chat.push(f.user('第三问'));
+    f.memory.start('normal', {}, false);
+    const gen3 = f.memory.generation;
+    blockCloseOutSync(new Error('delayed close-out network fail'));
+    await f.memory.tail;
+    assert.equal(f.memory.generation, gen3, 'late close-out failure must not clobber Gen 3');
+  } finally { f.dispose(); }
+});
+
+test('stopping a stream while auto memory is disabled keeps partial reply out on re-enable; lost /sync ack recovers after further edits; concurrent nested quiet does not leak prompt', async () => {
+  const f = fixture();
+  try {
+    f.c.chat = [f.user('开始')];
+    await f.memory.toggle(true);
+    f.memory.start('normal', {}, false);
+    await f.memory.intercept([], 16000, () => assert.fail('aborted'), 'normal');
+    f.c.chat.push(f.assistant('流式途中关掉记忆再停止的半句'));
+    f.c.streamingProcessor = { isFinished: false, isStopped: false, messageId: 1 };
+    await f.memory.toggle(false);
+    f.c.streamingProcessor = { isFinished: false, isStopped: true, messageId: 1, abortController: { signal: { aborted: true } } };
+    f.emit('GENERATION_STOPPED');
+    f.c.streamingProcessor = null;
+    await f.memory.toggle(true);
+    assert.equal(f.state().entries.length, 1, 'reply stopped while disabled must not enter memory on re-enable');
+    f.c.chat[1].mes = '作者手工补全的完整回复';
+    await f.emit('MESSAGE_EDITED', 1);
+    await f.memory.refresh();
+    assert.equal(f.state().entries.length, 2);
+
+    f.c.chat.push(f.user('新增一条消息'));
+    const origReq = f.memory.request;
+    let dropOnce = true;
+    f.memory.request = async (p, b) => {
+      const res = await origReq(p, b);
+      if (dropOnce && p.endsWith('/sync')) { dropOnce = false; throw new Error('network dropped after server commit'); }
+      return res;
+    };
+    await assert.rejects(f.memory.refresh(), /network dropped/);
+    assert.equal(f.c.chatMetadata.novelBridgeMemory.syncedEpoch, 2);
+    assert.equal(f.state().epoch, 3);
+    f.c.chat[2].mes = '丢回执后继续修改的消息';
+    await f.memory.chatChanged();
+    assert.equal(f.state().epoch, 4);
+    assert.equal(f.state().entries.length, 3);
+
+    let releaseContext;
+    f.memory.request = async (p, b) => {
+      if (p.endsWith('/context')) await new Promise(r => { releaseContext = r; });
+      return origReq(p, b);
+    };
+    f.memory.start('normal', {}, false);
+    const intercepting = f.memory.intercept([], 16000, () => assert.fail('aborted'), 'normal');
+    while (!releaseContext) await delay(10);
+    f.memory.start('quiet', {}, false);
+    await f.memory.intercept([], 8000, () => assert.fail('quiet aborted'), 'quiet');
+    releaseContext();
+    await intercepting;
+    assert.equal(f.prompt(), '', 'outer delayed recall must stay buffered while nested quiet is still active');
+    f.emit('GENERATION_ENDED');
+    assert.match(f.prompt(), /历史资料/, 'buffered outer prompt restores once nested quiet ends');
+  } finally { f.dispose(); }
 });

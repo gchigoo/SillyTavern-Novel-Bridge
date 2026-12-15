@@ -5,9 +5,11 @@ import { ChatMemory } from './chat-memory.js';
 const API = '/novel-bridge/api';
 const PROMPT = 'novel_bridge_memory';
 const ctx = () => SillyTavern.getContext();
-let root, expectedRevision = 0, canonRevision = 0, currentEditorKey = '', currentChat = null, finalizing = false;
+let root, expectedRevision = 0, expectedEpoch, canonRevision = 0, currentEditorKey = '', currentChat = null, finalizing = false;
 let activeNovel = null, activeServerChapter = null, manualLoadedChat = null;
+let manualGen = null, manualRun = null;
 let chatMemory;
+const supportedGeneration = type => ['normal', 'continue', 'regenerate', 'swipe'].includes(type || 'normal');
 let canonLoadSequence = 0;
 let canonSaving = false;
 let canonSaveTask = Promise.resolve();
@@ -25,10 +27,16 @@ const config = () => {
 };
 const selection = () => ({ chatId: chatId(), novelId: config().novelId || '', chapterNumber: Number(config().chapterNumber || 1) });
 const guard = new RaceGuard(selection);
-const clearPrompt = () => ctx().setExtensionPrompt(PROMPT, '', extension_prompt_types.IN_CHAT, 0, false, extension_prompt_roles.SYSTEM);
-const clearManualPrompt = () => { if (!chatMemory?.enabled()) clearPrompt(); };
+const setManualPrompt = text => ctx().setExtensionPrompt(PROMPT, text, extension_prompt_types.IN_CHAT, 0, false, extension_prompt_roles.SYSTEM);
+const clearPrompt = () => setManualPrompt('');
+const clearManualPrompt = () => { if (manualGen) manualGen.valid = false; if (!chatMemory?.enabled()) clearPrompt(); };
 function status(message, error = false) { $('status').textContent = message; $('status').classList.toggle('nb-error', error); }
-function fail(error) { clearManualPrompt(); status(error.message || '操作失败，请重试', true); }
+function fail(error, toast = false) {
+  clearManualPrompt();
+  const message = error.message || '操作失败，请重试';
+  status(message, true);
+  if (toast) window.toastr?.error(message, '长篇小说记忆', { preventDuplicates: true, timeOut: 10000, escapeHtml: true });
+}
 function requireSelection() {
   const s = selection();
   if (!s.chatId) throw new Error('请先打开一个聊天');
@@ -44,7 +52,7 @@ async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
 function persistEditor() {
   if (!currentEditorKey || currentChat !== chatId()) return;
   const value = Object.fromEntries(fieldNames.map(name => [name, $(name).value]));
-  config().editors[currentEditorKey] = { ...value, expectedRevision };
+  config().editors[currentEditorKey] = { ...value, expectedRevision, ...(expectedEpoch !== undefined ? { expectedEpoch } : {}) };
   ctx().saveMetadataDebounced();
 }
 function renderEditor() {
@@ -52,6 +60,7 @@ function renderEditor() {
   const saved = config().editors[currentEditorKey];
   for (const name of fieldNames) $(name).value = saved?.[name] ?? (name === 'delta' ? '[]' : '');
   expectedRevision = saved?.expectedRevision || 0;
+  expectedEpoch = Number.isInteger(saved?.expectedEpoch) ? saved.expectedEpoch : undefined;
   $('revision').textContent = `编辑基于 r${expectedRevision}；载入定稿可查看当前版本`;
   $('context').textContent = ''; $('sources').textContent = ''; $('warnings').textContent = ''; $('download').hidden = !s.novelId;
   $('download').href = `${API}/novels/${encodeURIComponent(s.novelId)}/chapters/${s.chapterNumber}/export`;
@@ -106,6 +115,10 @@ async function loadNovel() {
   if (editor.conflict) status('服务器设定版本已更新，草稿已保留。请先复制草稿，再载入服务器设定并合并后保存。', true);
   const chapter = detail.chapters.find(c => c.number === s.chapterNumber) || null;
   activeServerChapter = chapter;
+  if (!chapter?.needsReview && (chapter || expectedEpoch === undefined) && expectedEpoch !== detail.novel.epoch) {
+    expectedEpoch = detail.novel.epoch;
+    persistEditor();
+  }
   $('revision').textContent = `编辑基于 r${expectedRevision}；服务器 ${chapter ? `r${chapter.revision}${chapter.needsReview ? '（待复核）' : ''}` : '未定稿'}`;
   renderJobs(s, guard.begin('jobs'), detail.jobs);
   } catch (error) {
@@ -136,11 +149,26 @@ async function loadChapter() {
   const ticket = guard.begin('editor'), original = JSON.stringify(fieldNames.map(name => $(name).value));
   const result = await api(`/novels/${s.novelId}/chapters/${s.chapterNumber}`);
   if (!guard.valid(ticket) || original !== JSON.stringify(fieldNames.map(name => $(name).value))) return;
-  if (!result.chapter) { status('本章尚未定稿，当前草稿已保留'); return; }
+  if (!result.chapter) {
+    if (Number.isInteger(result.epoch)) {
+      expectedEpoch = result.epoch;
+      if (activeNovel?.id === s.novelId) activeNovel.epoch = result.epoch;
+      persistEditor();
+    }
+    status('本章尚未定稿，当前草稿已保留');
+    return;
+  }
   const ch = result.chapter;
   $('title').value = ch.title; $('draft').value = ch.content; $('summary').value = ch.summary;
   $('delta').value = JSON.stringify(ch.stateDelta, null, 2); $('storyTime').value = ch.storyTime;
-  expectedRevision = ch.revision; $('revision').textContent = `编辑基于 r${expectedRevision}${ch.needsReview ? '（待复核）' : ''}`;
+  expectedRevision = ch.revision;
+  const epoch = Number.isInteger(result.epoch) ? result.epoch : activeNovel?.epoch;
+  if (Number.isInteger(epoch)) {
+    expectedEpoch = epoch;
+    if (activeNovel?.id === s.novelId) activeNovel.epoch = epoch;
+  } else expectedEpoch = undefined;
+  activeServerChapter = { number: ch.number, revision: ch.revision, needsReview: ch.needsReview };
+  $('revision').textContent = `编辑基于 r${expectedRevision}${ch.needsReview ? '（待复核）' : ''}`;
   persistEditor(); status(ch.needsReview ? '请复核内容、摘要和状态变更后重新确认定稿' : '已载入定稿');
 }
 async function recall() {
@@ -148,24 +176,37 @@ async function recall() {
   clearManualPrompt(); status('正在召回记忆…');
   const result = await api(`/novels/${s.novelId}/context`, { chapterNumber: s.chapterNumber, query: outline });
   if (!guard.valid(ticket) || outline !== $('outline').value) return;
+  if (Number.isInteger(result.epoch)) {
+    expectedEpoch = result.epoch;
+    if (activeNovel?.id === s.novelId) activeNovel.epoch = result.epoch;
+    persistEditor();
+  }
   showContext(result); status(['记忆预览已更新', ...result.warnings].join('\n'));
 }
 async function analyze() {
   const s = requireSelection(), ticket = guard.begin('analysis');
-  const content = $('draft').value, summary = $('summary').value, delta = $('delta').value;
+  const content = $('draft').value, summary = $('summary').value, delta = $('delta').value, outline = $('outline').value;
   if (!content.trim()) throw new Error('请先填写或生成草稿');
   status('正在检查一致性，分析结果需作者确认…');
-  const result = await api(`/novels/${s.novelId}/analyze`, { chapterNumber: s.chapterNumber, content, query: $('outline').value });
-  if (!guard.valid(ticket) || $('draft').value !== content || $('summary').value !== summary || $('delta').value !== delta) return;
+  const result = await api(`/novels/${s.novelId}/analyze`, { chapterNumber: s.chapterNumber, content, query: outline });
+  if (!guard.valid(ticket) || $('draft').value !== content || $('summary').value !== summary || $('delta').value !== delta || $('outline').value !== outline) return;
   const sourceHash = await draftHash(content);
-  if (!guard.valid(ticket) || $('draft').value !== content || $('summary').value !== summary || $('delta').value !== delta) return;
+  if (!guard.valid(ticket) || $('draft').value !== content || $('summary').value !== summary || $('delta').value !== delta || $('outline').value !== outline) return;
   if (sourceHash !== result.sourceHash) throw new Error('分析草稿版本不匹配，请重新检查');
+  if (Number.isInteger(result.epoch)) {
+    expectedEpoch = result.epoch;
+    if (activeNovel?.id === s.novelId) activeNovel.epoch = result.epoch;
+  }
   $('summary').value = result.summary; $('delta').value = JSON.stringify(result.stateDelta, null, 2); persistEditor();
   status(['分析完成：请编辑摘要及状态变更后再确认定稿', ...result.warnings].join('\n'));
 }
 async function finalize() {
   if (finalizing) return;
   const s = requireSelection();
+  if (!activeNovel || activeNovel.id !== s.novelId) throw new Error('请先载入小说状态后再确认定稿');
+  if (activeServerChapter?.needsReview && expectedEpoch === undefined) {
+    throw new Error('本章处于待复核状态，请先载入定稿、召回记忆或执行一致性检查后再确认定稿');
+  }
   const payload = { expectedRevision, title: $('title').value, content: $('draft').value, summary: $('summary').value, stateDelta: parseStateDelta($('delta').value), storyTime: $('storyTime').value, sourceChatId: s.chatId };
   if (!payload.content.trim() || !payload.summary.trim()) throw new Error('定稿前请填写正文和摘要；分析不可用时可手动填写');
   if (!confirm(`确认定稿第 ${s.chapterNumber} 章，r${expectedRevision} → r${expectedRevision + 1}？\n\n摘要：\n${payload.summary}\n\n状态变更：\n${JSON.stringify(payload.stateDelta, null, 2)}\n\n定稿将写入历史并排队同步记忆；后续已定稿章节需复核。`)) return;
@@ -174,10 +215,14 @@ async function finalize() {
   const requestId = identities.get(identityKey).forPayload(payload);
   const ticket = guard.begin('finalize'); finalizing = true; $('finalize').disabled = true;
   try {
-    const result = await api(`/novels/${s.novelId}/chapters/${s.chapterNumber}/finalize`, { ...payload, requestId });
+    const result = await api(`/novels/${s.novelId}/chapters/${s.chapterNumber}/finalize`, { ...payload, requestId, ...(expectedEpoch !== undefined ? { expectedEpoch } : {}) });
     if (!guard.valid(ticket)) return;
     // Preserve edits made while the request was in flight; only advance their base revision.
     expectedRevision = result.revision; activeServerChapter = { number: result.chapterNumber, revision: result.revision, needsReview: false };
+    if (Number.isInteger(result.epoch)) {
+      expectedEpoch = result.epoch;
+      if (activeNovel?.id === s.novelId) activeNovel.epoch = result.epoch;
+    } else expectedEpoch = undefined;
     $('revision').textContent = `编辑基于 r${expectedRevision}；服务器 r${result.revision}`; persistEditor(); clearManualPrompt();
     status(`第${result.chapterNumber}章 r${result.revision} 已保存，同步任务已排队。${result.invalidatedChapters.length ? `第 ${result.invalidatedChapters.join('、')} 章待复核。` : ''}`);
     await refreshJobs();
@@ -186,42 +231,78 @@ async function finalize() {
 async function generate() {
   requireSelection(); if (!config().enabled) throw new Error('请先启用当前聊天的小说记忆');
   const send = document.querySelector('#send_textarea'); if (!send) throw new Error('找不到 SillyTavern 输入框');
-  const outline = $('outline').value.trim(); if (!outline) throw new Error('请填写本章大纲');
+  const rawOutline = $('outline').value, outline = rawOutline.trim(); if (!outline) throw new Error('请填写本章大纲');
   const previousInput = send.value;
   if (previousInput.trim() && previousInput !== outline) throw new Error('聊天输入框已有未发送内容，请先保存或发送后再生成章节');
   const ticket = guard.begin('generation'), originalDraft = $('draft').value;
   const originalMessages = ctx().chat.map(message => ({ message, text: message.mes }));
+  const run = manualRun = { chatId: chatId(), stopped: false, aborted: false, error: null };
   send.value = outline; send.dispatchEvent(new Event('input', { bubbles: true }));
   status('正在使用 SillyTavern 当前写作模型生成…');
-  await ctx().generate('normal');
+  try {
+    await ctx().generate('normal');
+  } finally {
+    if (manualRun === run) manualRun = null;
+  }
   if (!guard.valid(ticket)) return;
+  if (run.error) { fail(run.error, true); return; }
+  if (run.aborted) return;
+  const stream = ctx().streamingProcessor;
+  if (run.stopped || (stream && (!stream.isFinished || stream.isStopped || stream.abortController?.signal.aborted))) {
+    status('生成已中止，未自动填入半截草稿；如需保留可从聊天复制', true);
+    return;
+  }
   const messages = ctx().chat;
-  const result = [...messages].reverse().find(message => !message.is_user && !message.is_system && typeof message.mes === 'string' && message.mes.trim());
+  const result = [...messages].reverse().find(message => !message.is_user && !message.is_system && !message.extra?.tool_invocations && typeof message.mes === 'string' && message.mes.trim() && message.mes !== '...');
   const changed = result && !originalMessages.some(old => old.message === result && old.text === result.mes);
-  if (changed && canReplaceDraft({ ticketValid: guard.valid(ticket), originalDraft, currentDraft: $('draft').value })) {
+  if (changed && $('outline').value !== rawOutline) {
+    status('生成期间本章大纲已变更，未自动填入旧大纲生成的正文；如需保留可从聊天复制');
+  } else if (changed && canReplaceDraft({ ticketValid: guard.valid(ticket), originalDraft, currentDraft: $('draft').value })) {
     $('draft').value = result.mes; persistEditor(); status('已填入生成草稿，尚未定稿');
   } else if (changed) status('生成已完成；编辑区已有草稿，未覆盖。请从聊天复制需要的正文');
   else status('未获得新的生成正文，请检查酒馆模型连接或生成错误提示');
 }
 window.novelBridgeInterceptor = async (_chat, contextSize, abort, type) => {
-  clearPrompt();
   if (chatMemory?.enabled()) return chatMemory.intercept(_chat, contextSize, abort, type);
-  if (!root || !config().enabled || !['normal', 'continue', 'regenerate', 'swipe'].includes(type || 'normal')) return;
+  if (!supportedGeneration(type)) {
+    if (!manualGen?.prompt || manualGen.nested > 0 || manualGen.chatId !== chatId()) clearPrompt();
+    return;
+  }
+  clearPrompt();
+  if (!root || !config().enabled) return;
+  const activeGen = manualGen?.chatId === chatId() ? manualGen : null;
+  const activeRun = manualRun?.chatId === chatId() ? manualRun : null;
   const ticket = guard.begin('interceptor');
   try {
     const s = requireSelection(), outline = $('outline').value;
     const result = await api(`/novels/${s.novelId}/context`, { chapterNumber: s.chapterNumber, query: outline });
-    if (!guard.valid(ticket) || !config().enabled || outline !== $('outline').value) { abort(true); return; }
+    if (!guard.valid(ticket) || !config().enabled || outline !== $('outline').value) { if (activeRun) activeRun.aborted = true; abort(true); return; }
     const tokens = await ctx().getTokenCountAsync(result.contextText);
-    if (!guard.valid(ticket) || !config().enabled || outline !== $('outline').value) { abort(true); return; }
+    if (!guard.valid(ticket) || !config().enabled || outline !== $('outline').value) { if (activeRun) activeRun.aborted = true; abort(true); return; }
     if (!Number.isFinite(tokens) || !Number.isFinite(contextSize) || tokens > Math.floor(contextSize * 0.5)) throw new Error('记忆超过当前模型一半的上下文预算，请精简设定、状态或大纲');
-    ctx().setExtensionPrompt(PROMPT, result.contextText, extension_prompt_types.IN_CHAT, 0, false, extension_prompt_roles.SYSTEM);
+    if (Number.isInteger(result.epoch)) {
+      expectedEpoch = result.epoch;
+      if (activeNovel?.id === s.novelId) activeNovel.epoch = result.epoch;
+      persistEditor();
+    }
+    if (activeGen && manualGen === activeGen) {
+      activeGen.prompt = result.contextText;
+      activeGen.selectionKey = JSON.stringify(selection());
+      activeGen.outline = outline;
+      activeGen.valid = true;
+    }
+    if (!activeGen || activeGen.nested === 0) setManualPrompt(result.contextText);
     showContext(result);
     if (result.warnings.length) status(result.warnings.join('\n'));
-  } catch (error) { abort(true); if (guard.valid(ticket)) fail(error); }
+  } catch (error) {
+    if (activeRun) { activeRun.aborted = true; activeRun.error = error; }
+    abort(true);
+    if (guard.valid(ticket)) fail(error, true);
+  }
 };
 async function chatChanged() {
-  guard.invalidate(); clearManualPrompt(); currentChat = chatId(); manualLoadedChat = null;
+  guard.invalidate(); manualGen = null; manualRun = null; clearManualPrompt(); currentChat = chatId(); manualLoadedChat = null;
+  canonLoadSequence++; activeNovel = null; activeServerChapter = null; canonRevision = 0; $('canon').value = ''; $('canon').readOnly = true; $('jobs').replaceChildren();
   const settings = config(); $('enabled').checked = !!settings.enabled; $('chapter').value = settings.chapterNumber || 1;
   renderEditor(); status('仅“确认定稿”会写入记忆');
   if (!settings.enabled && !$('manualWorkbench')?.open) return;
@@ -256,10 +337,22 @@ function install() {
       $('autoStatus').textContent = text; $('autoStatus').classList.toggle('nb-error', error);
       if (error) window.toastr?.error(text, '长篇小说记忆', { preventDuplicates: true, timeOut: 10000, escapeHtml: true });
     },
-    preview: result => { $('autoContext').textContent = [result.contextText || '暂无匹配的历史记忆', ...result.warnings].join('\n'); },
-    changed: enabled => { $('autoEnabled').checked = enabled; if (enabled) { config().enabled = false; $('enabled').checked = false; ctx().saveMetadataDebounced(); } },
+    preview: result => { $('autoContext').textContent = result ? [result.contextText || '暂无匹配的历史记忆', ...result.warnings].join('\n') : ''; },
+    changed: enabled => {
+      $('autoEnabled').checked = enabled;
+      if (enabled) {
+        const wasManual = config().enabled;
+        config().enabled = false; $('enabled').checked = false;
+        manualGen = null; manualRun = null;
+        if (wasManual) guard.invalidate();
+        ctx().saveMetadataDebounced();
+      }
+    },
   });
-  $('autoEnabled').addEventListener('change', () => chatMemory.toggle($('autoEnabled').checked).catch(e => chatMemory.report(e.message, true)));
+  $('autoEnabled').addEventListener('change', () => {
+    if ($('autoEnabled').checked) { guard.invalidate(); manualGen = null; manualRun = null; }
+    chatMemory.toggle($('autoEnabled').checked).catch(e => chatMemory.report(e.message, true));
+  });
   for (const [name, retry] of [['autoRefresh', false], ['autoRetry', true]]) $(name).addEventListener('click', async () => { $(name).disabled = true; try { await chatMemory.refresh(retry); } catch (e) { chatMemory.report(e.message, true); } finally { $(name).disabled = false; } });
   const bind = (name, action) => $(name).addEventListener('click', async () => { const ticket = guard.begin(`button:${name}`); $(name).disabled = true; try { await action(); } catch (error) { if (guard.valid(ticket)) fail(error); } finally { $(name).disabled = false; } });
   bind('recall', recall); bind('generate', generate); bind('analyze', analyze); bind('finalize', finalize); bind('load', loadChapter); bind('refresh', refreshNovels); bind('jobsRefresh', refreshJobs);
@@ -271,7 +364,7 @@ function install() {
     persistEditor(); config().novelId = novel.id; config().chapterNumber = 1; $('chapter').value = 1; guard.invalidate(); clearManualPrompt(); renderEditor(); ctx().saveMetadataDebounced(); await refreshNovels(); status('小说已创建，请填写设定和本章大纲');
   });
   bind('saveCanon', async () => {
-    const s = requireSelection(); if (!activeNovel) throw new Error('请先载入小说');
+    const s = requireSelection(); if (!activeNovel || activeNovel.id !== s.novelId) throw new Error('请先载入小说');
     if ($('canon').readOnly || canonSaving) throw new Error('设定正在加载或保存，请稍后再试');
     if (!confirm('保存作者设定会将现有定稿章节标记为待复核。继续？')) return;
     const ticket = guard.begin('canon'), canon = $('canon').value;
@@ -282,6 +375,7 @@ function install() {
     const novel = await pending;
     if (!guard.valid(ticket)) return;
     activeNovel = novel; canonRevision = novel.canonRevision;
+    if (!activeServerChapter && Number.isInteger(novel.epoch)) { expectedEpoch = novel.epoch; persistEditor(); }
     if (activeServerChapter) {
       activeServerChapter = { ...activeServerChapter, needsReview: true };
       $('revision').textContent = `编辑基于 r${expectedRevision}；服务器 r${activeServerChapter.revision}（待复核）`;
@@ -309,12 +403,34 @@ function install() {
     if (!$('manualWorkbench').open || manualLoadedChat === chatId()) return;
     const ticket = guard.begin('lifecycle'); try { await refreshNovels(); } catch (error) { if (guard.valid(ticket)) fail(error); }
   });
-  $('enabled').addEventListener('change', async () => { config().enabled = $('enabled').checked; if (config().enabled) await chatMemory.toggle(false); guard.invalidate(); clearManualPrompt(); ctx().saveMetadataDebounced(); const ticket = guard.begin('lifecycle'); try { await (manualLoadedChat === chatId() ? loadNovel() : refreshNovels()); } catch (error) { if (guard.valid(ticket)) fail(error); } });
+  $('enabled').addEventListener('change', async () => { config().enabled = $('enabled').checked; manualGen = null; manualRun = null; if (config().enabled) await chatMemory.toggle(false); guard.invalidate(); clearManualPrompt(); ctx().saveMetadataDebounced(); const ticket = guard.begin('lifecycle'); try { await (manualLoadedChat === chatId() ? loadNovel() : refreshNovels()); } catch (error) { if (guard.valid(ticket)) fail(error); } });
   $('novel').addEventListener('change', async () => { persistEditor(); config().novelId = $('novel').value; guard.invalidate(); clearManualPrompt(); renderEditor(); ctx().saveMetadataDebounced(); const ticket = guard.begin('lifecycle'); try { await loadNovel(); } catch (error) { if (guard.valid(ticket)) fail(error); } });
   $('chapter').addEventListener('change', async () => { const number = Number($('chapter').value); if (!Number.isInteger(number) || number < 1 || number > 100000) { $('chapter').value = config().chapterNumber; return; } persistEditor(); config().chapterNumber = number; guard.invalidate(); clearManualPrompt(); renderEditor(); ctx().saveMetadataDebounced(); const ticket = guard.begin('lifecycle'); try { await loadNovel(); } catch (error) { if (guard.valid(ticket)) fail(error); } });
   for (const name of fieldNames) $(name).addEventListener('input', () => { if (name === 'outline') clearManualPrompt(); persistEditor(); });
-  $('canon').addEventListener('input', () => { const id = selection().novelId; if (id && activeNovel) { config().canonEditors[id] = { canon: $('canon').value, expectedRevision: canonRevision }; ctx().saveMetadataDebounced(); } });
-  ctx().eventSource.on(ctx().eventTypes.CHAT_CHANGED, chatChanged);
+  $('canon').addEventListener('input', () => { const id = selection().novelId; if (id && activeNovel?.id === id && currentChat === chatId()) { config().canonEditors[id] = { canon: $('canon').value, expectedRevision: canonRevision }; ctx().saveMetadataDebounced(); } });
+  const onEvent = (name, fn) => { if (ctx().eventTypes?.[name]) ctx().eventSource.on(ctx().eventTypes[name], fn); };
+  onEvent('CHAT_CHANGED', chatChanged);
+  onEvent('GENERATION_AFTER_COMMANDS', (type, _options, dryRun) => {
+    if (dryRun || chatMemory?.enabled() || !config().enabled) return;
+    if (supportedGeneration(type)) manualGen = { chatId: chatId(), selectionKey: JSON.stringify(selection()), outline: $('outline').value, nested: 0, prompt: '', valid: true, stopped: false };
+    else if (manualGen && manualGen.chatId === chatId()) { manualGen.nested++; clearPrompt(); }
+  });
+  onEvent('GENERATION_STOPPED', () => { if (manualGen) { manualGen.stopped = true; manualGen.valid = false; } if (manualRun) manualRun.stopped = true; });
+  onEvent('GENERATION_ENDED', () => {
+    if (!manualGen) return;
+    if (manualGen.nested > 0) {
+      manualGen.nested--;
+      if (
+        manualGen.nested === 0 && manualGen.valid && !manualGen.stopped && manualGen.prompt &&
+        manualGen.chatId === chatId() && JSON.stringify(selection()) === manualGen.selectionKey &&
+        $('outline').value === manualGen.outline && config().enabled && !chatMemory?.enabled()
+      ) {
+        setManualPrompt(manualGen.prompt);
+      }
+      return;
+    }
+    manualGen = null;
+  });
   chatMemory.installEvents();
   chatChanged();
   chatMemory.chatChanged();
