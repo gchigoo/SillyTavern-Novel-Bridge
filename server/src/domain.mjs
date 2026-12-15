@@ -20,7 +20,7 @@ export const schemas = {
   analyze: z.object({ chapterNumber, content: z.string().min(1).max(250000), query: z.string().max(8000).optional() }).strict(),
   analysis: z.object({ summary: z.string().max(6000), stateDelta: deltaSchema, warnings: z.array(z.string().max(2000)).max(50) }).strict(),
   finalize: z.object({
-    requestId: uuid, expectedRevision: z.number().int().nonnegative(), title: shortText,
+    requestId: uuid, expectedRevision: z.number().int().nonnegative(), expectedEpoch: z.number().int().nonnegative().optional(), title: shortText,
     content: z.string().min(1).max(250000), summary: z.string().min(1).max(6000), stateDelta: deltaSchema,
     storyTime: z.string().max(200), sourceChatId: z.string().max(500),
   }).strict(),
@@ -38,10 +38,37 @@ export function canonical(value) {
 export function hash(value) { return createHash('sha256').update(typeof value === 'string' ? value : canonical(value)).digest('hex'); }
 export function bankId(novelId) { return `novel-${parse(uuid, novelId)}`; }
 export function revisionTag(number, revision) { return `ch-${number}-r-${revision}`; }
+export function stripReasoningBlocks(text) {
+  const s = String(text || '');
+  const tagRe = /<(\/?)(suot|think|thinking)\b([^>]*)>/gi;
+  const stack = [];
+  let out = '', last = 0, match;
+  while ((match = tagRe.exec(s))) {
+    const close = match[1] === '/', name = match[2].toLowerCase(), attrs = match[3];
+    if (close) {
+      if (/\S/.test(attrs)) continue;
+      const idx = stack.lastIndexOf(name);
+      if (idx === -1) continue;
+      stack.length = idx;
+      if (!stack.length) last = tagRe.lastIndex;
+    } else {
+      if ((attrs && !/^\s/.test(attrs)) || attrs.trimEnd().endsWith('/')) continue;
+      if (!stack.length) out += s.slice(last, match.index);
+      stack.push(name);
+    }
+  }
+  if (!stack.length) out += s.slice(last);
+  return out.trim();
+}
 export function exportParts(novelId, number, revision) {
   parse(uuid, novelId); parse(chapterNumber, number);
   if (!Number.isSafeInteger(revision) || revision < 1) throw new AppError(400, 'INVALID_REVISION', '无效版本');
   return [novelId, 'chapters', String(number), `r${revision}.md`];
+}
+export function chatExportParts(vaultId, messageId, revision) {
+  parse(uuid, vaultId); parse(uuid, messageId);
+  if (!Number.isSafeInteger(revision) || revision < 1) throw new AppError(400, 'INVALID_REVISION', '无效版本');
+  return [`chat-${vaultId}`, messageId, `r${revision}.json`];
 }
 export function markdown(chapter) {
   const heading = String(chapter.title || '').replace(/[\r\n]+/g, ' ').trim();

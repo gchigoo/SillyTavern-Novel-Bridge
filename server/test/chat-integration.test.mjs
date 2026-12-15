@@ -147,10 +147,11 @@ test('automatic memory HTTP and durable PostgreSQL reconciliation with real HTTP
       assert.equal(all[0].status, 'failed');
       assert.equal(all[1].status, 'synced');
       assert.equal(state.deletes.length, 1);
-      // Bulk retry must not revive superseded r1.
+      // Bulk retry must not revive superseded r1, and vault state must not report superseded failures.
       const retried = await request(`/chats/${id}/retry`, {});
       assert.equal(retried.body.retried, 0);
       assert.equal((await jobs(id))[0].status, 'failed');
+      assert.equal((await chat.state('alice', id)).jobs.some(j => j.status === 'failed'), false);
     });
     await t.test('disappeared chat retain pauses with operation_missing instead of looping infinitely', async () => {
       await reset(); const id = await open(), a = message(); await stage(id, [a]); await sync(id, 0, [a]);
@@ -177,6 +178,42 @@ test('automatic memory HTTP and durable PostgreSQL reconciliation with real HTTP
       await worker().tick();
       assert.equal(state.retains.length, 6);
       assert.equal(state.banks.length, 1);
+    });
+    await t.test('lost retain acknowledgement with maxInFlight=1 never exceeds 1 upstream operation and legacy <think> migration re-indexes cleanly', async () => {
+      await reset();
+      const id = await open(), m1 = message('<think>旧版未清洗推理</think>林岚抵达白塔'), m2 = message('正常无标签消息');
+      await stage(id, [m1, m2]); await sync(id, 0, [m1, m2]);
+      state.lostAcknowledgements = 1;
+      const singleFlight = () => new ChatWorker(chat, provider, { exportRoot, pollMs: 0, retryBaseMs: 0, maxAttempts: 3, maxInFlight: 1 });
+      await singleFlight().tick();
+      assert.equal(state.operations.size, 1);
+      // Next tick must recover m1 without admitting m2 while maxInFlight=1.
+      await singleFlight().tick();
+      assert.equal(state.operations.size, 1);
+      for (const op of state.operations.values()) op.status = 'completed';
+      await singleFlight().tick();
+      await singleFlight().tick();
+      for (const op of state.operations.values()) op.status = 'completed';
+      await singleFlight().tick();
+      assert.equal((await jobs(id)).every(j => j.status === 'synced'), true);
+
+      // Simulate pre-upgrade 0.2.2 rows where reasoning_cleaned was NULL before migration.
+      const beforeJobs = await jobs(id);
+      await store.pool.query('UPDATE nb_chat_jobs SET reasoning_cleaned=NULL WHERE vault_id=$1', [id]);
+      await store.migrate();
+      const afterMigrate = await jobs(id);
+      const j1 = afterMigrate.find(j => j.message_id === m1.id);
+      const j2 = afterMigrate.find(j => j.message_id === m2.id);
+      assert.equal(j1.status, 'queued', 'legacy synced message with <think> must re-queue on migrate');
+      assert.notEqual(j1.operation_id, beforeJobs.find(j => j.message_id === m1.id).operation_id);
+      assert.equal(j2.status, 'synced', 'clean message without <think> must remain synced');
+      // While j1 is queued for re-indexing, stale <think> facts from j1 are immediately blocked from recall.
+      state.facts = [fact(id, m1, 1, { text: '旧版未清洗推理' }), fact(id, m2, 1)];
+      assert.deepEqual((await context(id, 1)).body.sources.map(s => s.messageId), [m2.id]);
+      state.retains.length = 0;
+      await singleFlight().tick();
+      assert.equal(state.retains.length, 1);
+      assert.equal(state.retains[0].body.items[0].content, '林岚抵达白塔');
     });
   } finally {
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });

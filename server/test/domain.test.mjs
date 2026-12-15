@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { filterFacts, replayState, buildContext, exportParts, hash, parse, schemas, visibleChapters, markdown } from '../src/domain.mjs';
+import { filterFacts, replayState, buildContext, exportParts, chatExportParts, stripReasoningBlocks, hash, parse, schemas, visibleChapters, markdown } from '../src/domain.mjs';
 import { exportRevision } from '../src/worker.mjs';
 
 const id = '20feb9bd-3c23-44b6-b9a6-0d9b04b732a8';
@@ -40,8 +40,20 @@ test('context preserves relevance ranking and includes only last two summaries',
   assert.deepEqual(buildContext(input, budget).sources, [result.sources[0]]);
 });
 test('export filename rejects traversal and unsafe identifiers', () => {
+  const msgId = '11111111-1111-4111-8111-111111111111';
   assert.deepEqual(exportParts(id, 1, 2), [id, 'chapters', '1', 'r2.md']);
   assert.throws(() => exportParts('../outside', 1, 1)); assert.throws(() => exportParts(id, -1, 1)); assert.throws(() => exportParts(id, 1, 0));
+  assert.deepEqual(chatExportParts(id, msgId, 3), [`chat-${id}`, msgId, 'r3.json']);
+  assert.throws(() => chatExportParts('../outside', msgId, 1));
+  assert.throws(() => chatExportParts(id, '../outside', 1));
+  assert.throws(() => chatExportParts(id, msgId, 0));
+});
+test('stripReasoningBlocks removes inline, nested, mixed and unclosed think, thinking and SUOT tags without touching prose', () => {
+  assert.equal(stripReasoningBlocks('<think>先构思伏笔\n假设反派出现</think>林岚走进白塔。<SUOT>1. 分支A\n2. 分支B</SUOT>'), '林岚走进白塔。');
+  assert.equal(stripReasoningBlocks('<THINKING attr="1">未闭合思考块'), '');
+  assert.equal(stripReasoningBlocks('<think>outer<think>inner</think>leaked</think>prose'), 'prose');
+  assert.equal(stripReasoningBlocks('<think id="1">a<thinking>b</thinking><SUOT>c</SUOT></think>kept'), 'kept');
+  assert.equal(stripReasoningBlocks('prefix<think>a<think>b</think>unclosed'), 'prefix');
 });
 test('hash is exact for text and canonical for payload key order', () => {
   assert.equal(hash('abc'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');

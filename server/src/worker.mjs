@@ -4,9 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { exportParts, markdown } from './domain.mjs';
 import { ProviderError } from './hindsight.mjs';
 
-export async function exportRevision(root, job) {
-  const filename = path.resolve(root, ...exportParts(job.novel_id, job.chapter_no, job.revision));
-  const content = markdown({ number: job.chapter_no, revision: job.revision, title: job.title, content: job.content });
+export async function writeImmutableFile(filename, content) {
   await mkdir(path.dirname(filename), { recursive: true });
   try { if (await readFile(filename, 'utf8') !== content) throw new ProviderError('export_mismatch'); return; }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -16,6 +14,11 @@ export async function exportRevision(root, job) {
     try { await link(temporary, filename); }
     catch (error) { if (error.code !== 'EEXIST') throw error; if (await readFile(filename, 'utf8') !== content) throw new ProviderError('export_mismatch'); }
   } finally { await unlink(temporary).catch(() => {}); }
+}
+export async function exportRevision(root, job) {
+  const filename = path.resolve(root, ...exportParts(job.novel_id, job.chapter_no, job.revision));
+  const content = markdown({ number: job.chapter_no, revision: job.revision, title: job.title, content: job.content });
+  await writeImmutableFile(filename, content);
 }
 export function serializeClient(client) {
   let chain = Promise.resolve();
@@ -29,15 +32,18 @@ export function serializeClient(client) {
 }
 export async function runConcurrent(items, concurrency, fn, shouldStop = () => false) {
   if (!items.length) return;
-  let index = 0;
+  let index = 0, failed = false;
   const limit = Math.max(1, Math.min(concurrency, items.length));
-  await Promise.all(Array.from({ length: limit }, async () => {
-    while (!shouldStop()) {
+  const results = await Promise.allSettled(Array.from({ length: limit }, async () => {
+    while (!shouldStop() && !failed) {
       const current = index++;
       if (current >= items.length) break;
-      await fn(items[current]);
+      try { await fn(items[current]); }
+      catch (error) { failed = true; throw error; }
     }
   }));
+  const rejected = results.find(r => r.status === 'rejected');
+  if (rejected) throw rejected.reason;
 }
 export class Worker {
   constructor(store, hindsight, { exportRoot, pollMs = 5000, maxAttempts = 8, retryBaseMs = 1000, processingTimeoutMs = 1800000, maxInFlight = 20, batchSize = 20, concurrency = 4 } = {}) {
@@ -51,20 +57,29 @@ export class Worker {
       c = await this.store.pool.connect();
       locked = (await c.query('SELECT pg_try_advisory_lock(784210611) AS locked')).rows[0].locked;
       if (!locked) return false;
-      const inFlight = (await c.query("SELECT count(*)::int AS n FROM nb_jobs WHERE status='processing'")).rows[0].n;
-      const statuses = inFlight < this.maxInFlight ? ['queued', 'processing', 'retry'] : ['processing', 'retry'];
+      const inFlightSql = "SELECT count(*)::int AS n FROM nb_jobs WHERE status='processing' OR (status='retry' AND (submitted_at IS NOT NULL OR exported))";
+      const inFlight = (await c.query(inFlightSql)).rows[0].n;
       const readyFilter = `j.status = ANY($1::text[]) AND j.retry_at<=now()
         AND NOT EXISTS(SELECT 1 FROM nb_jobs old WHERE old.novel_id=j.novel_id AND old.chapter_no=j.chapter_no AND old.revision<j.revision AND NOT (old.status='synced' OR (old.status='failed' AND old.terminal)))`;
-      const { rows } = await c.query(`SELECT j.*,r.title,r.content,r.summary,r.story_time FROM nb_jobs j JOIN nb_revisions r USING(novel_id,chapter_no,revision)
-        WHERE ${readyFilter}
-        ORDER BY (j.status='processing'),j.retry_at,j.created_at,j.id LIMIT $2`, [statuses, this.batchSize]);
+      const selectCols = `SELECT j.*,
+          CASE WHEN NOT j.exported OR j.submitted_at IS NULL THEN r.title END AS title,
+          CASE WHEN NOT j.exported OR j.submitted_at IS NULL THEN r.content END AS content,
+          CASE WHEN j.submitted_at IS NULL THEN r.summary END AS summary,
+          CASE WHEN j.submitted_at IS NULL THEN r.story_time END AS story_time
+        FROM nb_jobs j JOIN nb_revisions r USING(novel_id,chapter_no,revision)`;
+      const pollRows = (await c.query(`${selectCols} WHERE ${readyFilter} AND (j.submitted_at IS NOT NULL OR j.exported) ORDER BY j.retry_at,j.created_at,j.id LIMIT $2`, [['processing', 'retry'], this.batchSize])).rows;
+      const slots = Math.min(this.batchSize - pollRows.length, Math.max(0, this.maxInFlight - inFlight));
+      const submitRows = slots > 0 ? (await c.query(`${selectCols} WHERE ${readyFilter} AND j.submitted_at IS NULL AND (j.status='queued' OR NOT j.exported) ORDER BY (j.status='queued'),j.retry_at,j.created_at,j.id LIMIT $2`, [['retry', 'queued'], slots])).rows : [];
+      const rows = pollRows.concat(submitRows);
       // Every selected job belongs to a distinct (novel_id, chapter_no) due to NOT EXISTS.
       const db = serializeClient(c);
       await runConcurrent(rows, this.concurrency, job => this.process(db, job), () => this.stopping);
-      if (this.stopping || rows.length < this.batchSize) return false;
-      const nextInFlight = (await c.query("SELECT count(*)::int AS n FROM nb_jobs WHERE status='processing'")).rows[0].n;
-      const nextStatuses = nextInFlight < this.maxInFlight ? ['queued', 'processing', 'retry'] : ['processing', 'retry'];
-      return (await c.query(`SELECT EXISTS(SELECT 1 FROM nb_jobs j WHERE ${readyFilter}) AS more`, [nextStatuses])).rows[0].more;
+      if (this.stopping || !rows.length) return false;
+      const nextInFlight = (await c.query(inFlightSql)).rows[0].n;
+      if (nextInFlight < this.maxInFlight) {
+        return (await c.query(`SELECT EXISTS(SELECT 1 FROM nb_jobs j WHERE ${readyFilter}) AS more`, [['queued', 'processing', 'retry']])).rows[0].more;
+      }
+      return (await c.query(`SELECT EXISTS(SELECT 1 FROM nb_jobs j WHERE ${readyFilter} AND (j.submitted_at IS NOT NULL OR j.exported)) AS more`, [['processing', 'retry']])).rows[0].more;
     } finally {
       if (locked) await c.query('SELECT pg_advisory_unlock(784210611)').catch(error => { releaseError = error; });
       c?.release(releaseError); this.running = false;

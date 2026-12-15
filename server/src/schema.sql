@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS nb_jobs (
 ALTER TABLE nb_jobs ADD COLUMN IF NOT EXISTS submitted_at timestamptz;
 CREATE INDEX IF NOT EXISTS nb_jobs_ready ON nb_jobs(status,retry_at);
 CREATE INDEX IF NOT EXISTS nb_jobs_active ON nb_jobs(retry_at,created_at,id) WHERE status IN ('queued','processing','retry');
+CREATE INDEX IF NOT EXISTS nb_jobs_novel_synced ON nb_jobs(novel_id,created_at DESC,id DESC) WHERE status='synced';
 CREATE TABLE IF NOT EXISTS nb_requests (
  novel_id uuid NOT NULL REFERENCES nb_novels(id), request_id uuid NOT NULL, payload_hash text NOT NULL, receipt jsonb NOT NULL,
  PRIMARY KEY(novel_id,request_id)
@@ -63,10 +64,12 @@ CREATE TABLE IF NOT EXISTS nb_chat_jobs (
  operation_id uuid NOT NULL UNIQUE, status text NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','processing','retry','paused','synced','failed')),
  attempts integer NOT NULL DEFAULT 0, terminal boolean NOT NULL DEFAULT false, exported boolean NOT NULL DEFAULT false,
  error text, retry_at timestamptz NOT NULL DEFAULT now(), created_at timestamptz NOT NULL DEFAULT now(),
- submitted_at timestamptz,
+ submitted_at timestamptz, reasoning_cleaned boolean DEFAULT true,
  UNIQUE(vault_id,message_id,revision), FOREIGN KEY(vault_id,message_id,revision) REFERENCES nb_chat_revisions(vault_id,message_id,revision)
 );
 ALTER TABLE nb_chat_jobs ADD COLUMN IF NOT EXISTS submitted_at timestamptz;
+ALTER TABLE nb_chat_jobs ADD COLUMN IF NOT EXISTS reasoning_cleaned boolean;
+ALTER TABLE nb_chat_jobs ALTER COLUMN reasoning_cleaned SET DEFAULT true;
 CREATE INDEX IF NOT EXISTS nb_chat_jobs_ready ON nb_chat_jobs(status,retry_at);
 CREATE INDEX IF NOT EXISTS nb_chat_jobs_active ON nb_chat_jobs(retry_at,created_at,id) WHERE status IN ('queued','processing','retry');
 CREATE INDEX IF NOT EXISTS nb_chat_jobs_vault_status ON nb_chat_jobs(vault_id,status);

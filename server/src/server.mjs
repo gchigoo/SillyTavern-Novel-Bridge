@@ -34,7 +34,7 @@ export function createApp({ store, hindsight, analyzer, chatHindsight = new Chat
   router.post('/novels', async (req, res) => { const input = parse(schemas.create, req.body); res.status(201).json(await store.create(req.owner, input.title)); });
   router.get('/novels/:id', async (req, res) => res.json(await store.detail(req.owner, req.novelId)));
   router.put('/novels/:id/canon', async (req, res) => res.json(await store.saveCanon(req.owner, req.novelId, parse(schemas.canon, req.body))));
-  router.get('/novels/:id/chapters/:number', async (req, res) => res.json({ chapter: await store.chapter(req.owner, req.novelId, req.chapterNumber) }));
+  router.get('/novels/:id/chapters/:number', async (req, res) => res.json(await store.chapterSnapshot(req.owner, req.novelId, req.chapterNumber)));
   router.get('/novels/:id/chapters/:number/export', async (req, res) => {
     const chapter = await store.chapter(req.owner, req.novelId, req.chapterNumber);
     if (!chapter) throw new AppError(404, 'NOT_FOUND', '章节不存在');
@@ -47,7 +47,7 @@ export function createApp({ store, hindsight, analyzer, chatHindsight = new Chat
     let result;
     try { result = await analyzer.analyze(context.contextText, input.content); } catch (error) { throw analysisFailure(error); }
     await store.checkEpoch(req.owner, req.novelId, context.epoch);
-    res.json({ ...result, warnings: [...context.warnings, ...result.warnings] });
+    res.json({ ...result, epoch: context.epoch, warnings: [...context.warnings, ...result.warnings] });
   });
   router.post('/novels/:id/chapters/:number/finalize', async (req, res) => res.json(await store.finalize(req.owner, req.novelId, req.chapterNumber, parse(schemas.finalize, req.body))));
   router.post('/novels/:id/jobs/:jobId/retry', async (req, res) => {
@@ -69,7 +69,9 @@ export async function start(env = process.env) {
   for (const key of ['DATABASE_URL', 'GATEWAY_SECRET', 'PUBLIC_ORIGIN', 'HINDSIGHT_URL', 'HINDSIGHT_API_KEY', 'CPA_BASE_URL', 'CPA_API_KEY', 'EXPORT_ROOT']) if (!env[key]) throw new Error(`Missing ${key}`);
   const store = new Store(env.DATABASE_URL); await store.migrate();
   const hindsight = new Hindsight({ url: env.HINDSIGHT_URL, key: env.HINDSIGHT_API_KEY, recallTimeout: Number(env.RECALL_TIMEOUT_MS || 90000), operationTimeout: Number(env.OPERATION_TIMEOUT_MS || 15000) });
-  const analyzer = new Analyzer({ url: env.CPA_BASE_URL, key: env.CPA_API_KEY, model: env.CPA_MODEL || 'gpt-5.6-luna', timeout: Number(env.ANALYSIS_TIMEOUT_MS || 300000) });
+  const rawEffort = env.CPA_REASONING_EFFORT;
+  const reasoningEffort = rawEffort === undefined ? 'medium' : (['none', 'off', 'false', ''].includes(rawEffort.trim().toLowerCase()) ? null : rawEffort.trim());
+  const analyzer = new Analyzer({ url: env.CPA_BASE_URL, key: env.CPA_API_KEY, model: env.CPA_MODEL || 'gpt-5.6-luna', timeout: Number(env.ANALYSIS_TIMEOUT_MS || 300000), reasoningEffort });
   const app = createApp({ store, hindsight, analyzer, gatewaySecret: env.GATEWAY_SECRET, publicOrigin: env.PUBLIC_ORIGIN });
   const processingTimeoutMs = Number(env.PROCESSING_TIMEOUT_MS || 1800000);
   const worker = new Worker(store, hindsight, { exportRoot: env.EXPORT_ROOT, processingTimeoutMs });

@@ -1,10 +1,9 @@
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
-import { AppError, hash, parse, uuid } from './domain.mjs';
+import { AppError, hash, parse, uuid, chatExportParts, stripReasoningBlocks } from './domain.mjs';
 import { Hindsight, ProviderError, jsonRequest, recallFailure } from './hindsight.mjs';
 import { compactRecallQuery } from './recall-query.mjs';
-import { Worker, runConcurrent, serializeClient } from './worker.mjs';
-import { mkdir, readFile, writeFile, link, unlink } from 'node:fs/promises';
+import { Worker, runConcurrent, serializeClient, writeImmutableFile } from './worker.mjs';
 import path from 'node:path';
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -30,7 +29,7 @@ export class ChatStore {
   async open(owner, { id, binding }) {
     return this.store.transaction(async c => {
       await c.query('INSERT INTO nb_chat_vaults(id,owner,binding) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [id, owner, binding]);
-      const v = await this.owned(c, owner, id);
+      const v = await this.owned(c, owner, id, 'FOR SHARE');
       if (v.binding !== binding) throw new AppError(409, 'CHAT_BINDING', '该记忆库属于另一个聊天');
       const rows = (await c.query('SELECT message_id,content_hash FROM nb_chat_entries WHERE vault_id=$1 AND position IS NOT NULL ORDER BY position', [id])).rows;
       return { id: v.id, epoch: v.epoch, entries: rows.map(r => ({ id: r.message_id, hash: r.content_hash })) };
@@ -40,7 +39,10 @@ export class ChatStore {
     return this.store.transaction(async c => {
       const vault = await this.owned(c, owner, id);
       const rows = (await c.query('SELECT message_id,content_hash FROM nb_chat_entries WHERE vault_id=$1 AND position IS NOT NULL ORDER BY position', [id])).rows;
-      const jobs = (await c.query("SELECT status,count(*)::int AS count FROM nb_chat_jobs WHERE vault_id=$1 GROUP BY status", [id])).rows;
+      const jobs = (await c.query(`SELECT status,count(*)::int AS count FROM nb_chat_jobs j
+        WHERE j.vault_id=$1
+        AND NOT (j.status='failed' AND j.terminal AND EXISTS(SELECT 1 FROM nb_chat_jobs newer WHERE newer.vault_id=j.vault_id AND newer.message_id=j.message_id AND newer.revision>j.revision))
+        GROUP BY status`, [id])).rows;
       return { id, epoch: vault.epoch, entries: rows.map(r => ({ id: r.message_id, hash: r.content_hash })), jobs };
     }, 'ISOLATION LEVEL REPEATABLE READ READ ONLY');
   }
@@ -112,7 +114,7 @@ export class ChatStore {
   async retry(owner, id) {
     return this.store.transaction(async c => {
       await this.owned(c, owner, id, 'FOR UPDATE');
-      const jobs = (await c.query(`SELECT j.id,j.terminal,j.operation_id FROM nb_chat_jobs j
+      const jobs = (await c.query(`SELECT j.id,j.terminal,j.error,j.operation_id FROM nb_chat_jobs j
         WHERE j.vault_id=$1 AND j.status IN ('paused','failed')
         AND NOT (j.status='failed' AND j.terminal AND EXISTS(SELECT 1 FROM nb_chat_jobs newer WHERE newer.vault_id=j.vault_id AND newer.message_id=j.message_id AND newer.revision>j.revision))
         FOR UPDATE`, [id])).rows;
@@ -137,10 +139,11 @@ export class ChatHindsight extends Hindsight {
     } }));
   }
   async retain(job) {
+    const cleaned = stripReasoningBlocks(job.content);
     let result;
     try {
       result = await jsonRequest(this.path(job.vault_id, '/memories'), { key: this.key, timeout: this.operationTimeout, method: 'POST', body: {
-        items: [{ content: job.content, context: `聊天消息；说话类型：${job.role}；名称：${job.name}`,
+        items: [{ content: cleaned, context: `聊天消息；说话类型：${job.role}；名称：${job.name}`,
           document_id: `message-${job.message_id}`, metadata: { vault_id: job.vault_id, message_id: job.message_id, revision: String(job.revision), role: job.role },
           tags: [chatTag(job.message_id, job.revision)], update_mode: 'replace' }], async: true, operation_id: job.operation_id,
       } });
@@ -157,7 +160,7 @@ export class ChatHindsight extends Hindsight {
   async recall(id, entries, query) {
     if (!entries.length) return [];
     const body = {
-      query: compactRecallQuery(query || '当前聊天中的人物、地点、事件和未解决的伏笔'), types: ['world', 'experience'], budget: 'low', max_tokens: 2500,
+      query: compactRecallQuery(query || '当前聊天中的人物、地点、事件和未解决的伏笔'), types: ['world', 'experience'], budget: 'low', max_tokens: entries.length > this.maxRecallTags ? 5000 : 2500,
     };
     if (entries.length <= this.maxRecallTags) {
       body.tags = entries.map(e => chatTag(e.message_id, e.revision));
@@ -206,22 +209,30 @@ export class ChatWorker extends Worker {
       c = await this.store.pool.connect();
       locked = (await c.query('SELECT pg_try_advisory_lock(784210612) AS locked')).rows[0].locked;
       if (!locked) return false;
-      const inFlight = (await c.query("SELECT count(*)::int AS n FROM nb_chat_jobs WHERE status='processing'")).rows[0].n;
-      const statuses = inFlight < this.maxInFlight ? ['queued', 'processing', 'retry'] : ['processing', 'retry'];
+      const inFlightSql = "SELECT count(*)::int AS n FROM nb_chat_jobs WHERE status='processing' OR (status='retry' AND (submitted_at IS NOT NULL OR exported))";
+      const inFlight = (await c.query(inFlightSql)).rows[0].n;
       const readyFilter = `j.status = ANY($1::text[]) AND j.retry_at<=now()
         AND NOT EXISTS(SELECT 1 FROM nb_chat_jobs old WHERE old.vault_id=j.vault_id AND old.message_id=j.message_id AND old.revision<j.revision AND NOT (old.status='synced' OR (old.status='failed' AND old.terminal)))`;
-      const jobs = (await c.query(`SELECT j.*,r.content_hash,o.role,o.name,o.content FROM nb_chat_jobs j
+      const selectCols = `SELECT j.*,r.content_hash,
+          CASE WHEN NOT j.exported OR j.submitted_at IS NULL THEN o.role END AS role,
+          CASE WHEN NOT j.exported OR j.submitted_at IS NULL THEN o.name END AS name,
+          CASE WHEN NOT j.exported OR j.submitted_at IS NULL THEN o.content END AS content
+        FROM nb_chat_jobs j
         JOIN nb_chat_revisions r USING(vault_id,message_id,revision)
-        LEFT JOIN nb_chat_objects o USING(vault_id,message_id,content_hash)
-        WHERE ${readyFilter}
-        ORDER BY (j.status='processing'),j.retry_at,j.created_at,j.id LIMIT $2`, [statuses, this.batchSize])).rows;
+        LEFT JOIN nb_chat_objects o USING(vault_id,message_id,content_hash)`;
+      const pollRows = (await c.query(`${selectCols} WHERE ${readyFilter} AND (j.submitted_at IS NOT NULL OR j.exported) ORDER BY j.retry_at,j.created_at,j.id LIMIT $2`, [['processing', 'retry'], this.batchSize])).rows;
+      const slots = Math.min(this.batchSize - pollRows.length, Math.max(0, this.maxInFlight - inFlight));
+      const submitRows = slots > 0 ? (await c.query(`${selectCols} WHERE ${readyFilter} AND j.submitted_at IS NULL AND (j.status='queued' OR NOT j.exported) ORDER BY (j.status='queued'),j.retry_at,j.created_at,j.id LIMIT $2`, [['retry', 'queued'], slots])).rows : [];
+      const jobs = pollRows.concat(submitRows);
       // Every selected job belongs to a distinct (vault_id, message_id) due to NOT EXISTS.
       const db = serializeClient(c);
       await runConcurrent(jobs, this.concurrency, job => this.process(db, job), () => this.stopping);
-      if (this.stopping || jobs.length < this.batchSize) return false;
-      const nextInFlight = (await c.query("SELECT count(*)::int AS n FROM nb_chat_jobs WHERE status='processing'")).rows[0].n;
-      const nextStatuses = nextInFlight < this.maxInFlight ? ['queued', 'processing', 'retry'] : ['processing', 'retry'];
-      return (await c.query(`SELECT EXISTS(SELECT 1 FROM nb_chat_jobs j WHERE ${readyFilter}) AS more`, [nextStatuses])).rows[0].more;
+      if (this.stopping || !jobs.length) return false;
+      const nextInFlight = (await c.query(inFlightSql)).rows[0].n;
+      if (nextInFlight < this.maxInFlight) {
+        return (await c.query(`SELECT EXISTS(SELECT 1 FROM nb_chat_jobs j WHERE ${readyFilter}) AS more`, [['queued', 'processing', 'retry']])).rows[0].more;
+      }
+      return (await c.query(`SELECT EXISTS(SELECT 1 FROM nb_chat_jobs j WHERE ${readyFilter} AND (j.submitted_at IS NOT NULL OR j.exported)) AS more`, [['processing', 'retry']])).rows[0].more;
     } finally {
       if (locked) await c.query('SELECT pg_advisory_unlock(784210612)').catch(error => { releaseError = error; });
       c?.release(releaseError); this.running = false;
@@ -230,28 +241,15 @@ export class ChatWorker extends Worker {
   async process(c, job) {
     try {
       if (!job.exported) {
-        const dir = path.join(this.exportRoot, `chat-${job.vault_id}`, job.message_id);
+        const filename = path.resolve(this.exportRoot, ...chatExportParts(job.vault_id, job.message_id, job.revision));
         const content = JSON.stringify({ messageId: job.message_id, revision: job.revision, deleted: job.content_hash === null, role: job.role, name: job.name, content: job.content }, null, 2);
-        const filename = path.join(dir, `r${job.revision}.json`);
-        try {
-          await mkdir(dir, { recursive: true });
-          let existing;
-          try { existing = await readFile(filename, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-          if (existing !== undefined) {
-            if (existing !== content) throw new ProviderError('export_mismatch');
-          } else {
-            const temporary = `${filename}.${randomUUID()}.tmp`;
-            try {
-              await writeFile(temporary, content, { flag: 'wx', mode: 0o600 });
-              try { await link(temporary, filename); }
-              catch (error) { if (error.code !== 'EEXIST') throw error; if (await readFile(filename, 'utf8') !== content) throw new ProviderError('export_mismatch'); }
-            } finally { await unlink(temporary).catch(() => {}); }
-          }
-        } catch (error) { throw error instanceof ProviderError ? error : new ProviderError('export_failed'); }
+        try { await writeImmutableFile(filename, content); }
+        catch (error) { throw error instanceof ProviderError ? error : new ProviderError('export_failed'); }
         await c.query('UPDATE nb_chat_jobs SET exported=true WHERE id=$1', [job.id]);
       }
-      if (job.content_hash === null) {
+      if (job.content_hash === null || (job.submitted_at == null && !stripReasoningBlocks(job.content))) {
         // Earlier uncertain retains must finish before this idempotent delete can run.
+        if (job.content_hash !== null) await this.hindsight.ensureBank(job.vault_id);
         await this.hindsight.remove(job);
         await c.query("UPDATE nb_chat_jobs SET status='synced',terminal=true,error=NULL WHERE id=$1", [job.id]); return;
       }

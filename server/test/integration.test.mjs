@@ -86,6 +86,11 @@ test('HTTP, PostgreSQL transactions and durable worker against real local HTTP s
       await reset(); const novel = await create();
       await finalize(novel.id, 1); await finalize(novel.id, 2); await finalize(novel.id, 3);
       const revised = await finalize(novel.id, 1, input(1)); assert.deepEqual(revised.body.invalidatedChapters, [2, 3]);
+      // Finalizing chapter 3 while chapter 2 still needsReview is rejected; stale expectedEpoch on chapter 2 is rejected.
+      assert.equal((await finalize(novel.id, 3, input(1))).status, 409);
+      assert.equal((await finalize(novel.id, 2, input(1, { expectedEpoch: 1 }))).status, 409);
+      const ch2Snap = await request(`/novels/${novel.id}/chapters/2`);
+      assert.equal(ch2Snap.status, 200); assert.equal(ch2Snap.body.chapter.needsReview, true); assert.equal(ch2Snap.body.epoch, revised.body.epoch);
       const blocked = await request(`/novels/${novel.id}/context`, { chapterNumber: 4, query: '' });
       assert.equal(blocked.status, 409); assert.deepEqual(blocked.body.error.details.chapters, [2, 3]); assert.equal(services.state.recalls.length, 0);
       await finalize(novel.id, 2, input(1)); assert.equal((await store.chapter('alice', novel.id, 2)).needsReview, false); assert.equal((await store.chapter('alice', novel.id, 3)).needsReview, true);
@@ -156,13 +161,16 @@ test('HTTP, PostgreSQL transactions and durable worker against real local HTTP s
       const detail = await store.detail('alice', novel.id); assert.equal(detail.jobs.find(j => j.id === second.jobId).blockedByEarlierJob, true);
     });
     await t.test('terminal failure retry allocates a new durable identity and same-chapter ordering stays serial', async () => {
-      await reset(); const novel = await create(), first = (await finalize(novel.id, 1)).body, second = (await finalize(novel.id, 1, input(1))).body;
+      await reset(); const novel = await create(), first = (await finalize(novel.id, 1)).body;
       await worker().tick(); const original = await job(first.jobId); services.state.operations.get(original.operation_id).status = 'failed';
-      await worker().tick(); assert.equal((await job(first.jobId)).status, 'failed'); assert.equal((await job(second.jobId)).status, 'queued');
+      await worker().tick(); assert.equal((await job(first.jobId)).status, 'failed');
       await request(`/novels/${novel.id}/jobs/${first.jobId}/retry`, {}); const retried = await job(first.jobId); assert.notEqual(retried.operation_id, original.operation_id);
-      await worker().tick(); services.state.operations.get(retried.operation_id).status = 'completed'; await worker().tick();
-      assert.equal((await job(first.jobId)).status, 'synced'); await worker().tick();
-      assert.equal((await job(second.jobId)).status, 'processing');
+      await worker().tick(); assert.equal((await job(first.jobId)).status, 'processing');
+      const second = (await finalize(novel.id, 1, input(1))).body;
+      await worker().tick(); assert.equal((await job(second.jobId)).status, 'queued');
+      services.state.operations.get(retried.operation_id).status = 'completed';
+      await worker().tick(); assert.equal((await job(first.jobId)).status, 'synced');
+      await worker().tick(); assert.equal((await job(second.jobId)).status, 'processing');
       assert.deepEqual(services.state.retains.map(r => r.body.items[0].metadata.revision), ['1', '1', '2']);
     });
     await t.test('disk export failure retains immutable SQL chapter and exposes retry status without submission', async () => {
@@ -193,10 +201,13 @@ test('HTTP, PostgreSQL transactions and durable worker against real local HTTP s
       await request(`/novels/${novel.id}/jobs/${receipt.jobId}/retry`, {});
       await worker().tick();
       assert.equal(services.state.retains.length, 2);
-      // Processing timeout pauses stuck operations.
+      // Processing timeout pauses stuck operations; manual retry preserves operation_id because upstream may still be running.
+      const beforeTimeoutOp = (await job(receipt.jobId)).operation_id;
       await new Worker(store, hindsight, { exportRoot, pollMs: 0, retryBaseMs: 0, processingTimeoutMs: 0 }).tick();
       assert.equal((await job(receipt.jobId)).status, 'paused');
       assert.equal((await job(receipt.jobId)).error, 'operation_timeout');
+      await request(`/novels/${novel.id}/jobs/${receipt.jobId}/retry`, {});
+      assert.equal((await job(receipt.jobId)).operation_id, beforeTimeoutOp);
     });
     await t.test('terminal failure can be superseded by a newer revision and refuses late retry afterwards', async () => {
       await reset(); const novel = await create(), first = (await finalize(novel.id, 1)).body, second = (await finalize(novel.id, 1, input(1))).body;
@@ -205,6 +216,9 @@ test('HTTP, PostgreSQL transactions and durable worker against real local HTTP s
       services.state.operations.get(firstJob.operation_id).status = 'failed';
       await worker().tick();
       assert.equal((await job(first.jobId)).status, 'failed');
+      // Even while r2 is still queued (before next worker tick), r1 is already marked superseded and refuses retry.
+      assert.equal((await store.detail('alice', novel.id)).jobs.find(j => j.id === first.jobId).superseded, true);
+      assert.equal((await request(`/novels/${novel.id}/jobs/${first.jobId}/retry`, {})).status, 409);
       // Next tick allows r2 to proceed without retrying obsolete r1.
       await worker().tick();
       assert.equal((await job(second.jobId)).status, 'processing');
